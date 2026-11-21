@@ -1,6 +1,11 @@
 use candle::{D, Result, Tensor};
 use candle_nn::{Conv1d, Conv1dConfig, Module, VarBuilder, ops::log_softmax};
 
+use crate::parakeet::alignment::AlignedToken;
+use crate::parakeet::decoder::{Decoder, DecoderState, confidence_from_span};
+use crate::parakeet::model::DecodingConfig;
+use crate::parakeet::tokenizer;
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct ConvASRDecoderArgs {
     pub(crate) feat_in: usize,
@@ -43,5 +48,109 @@ impl ConvASRDecoder {
         let logits = self.conv.forward(&x)?;
         let logits = logits.transpose(1, 2)?; // (B, T, C)
         log_softmax(&logits, D::Minus1)
+    }
+}
+
+/// Greedy CTC decoding: collapse repeats, drop blanks.
+#[derive(Debug, Clone)]
+pub(crate) struct CtcDecoder {
+    pub(crate) head: ConvASRDecoder,
+    pub(crate) vocabulary: Vec<String>,
+    pub(crate) time_ratio: f64,
+}
+
+impl Decoder for CtcDecoder {
+    fn vocabulary(&self) -> &[String] {
+        &self.vocabulary
+    }
+
+    /// Always greedy and stateless; `config` and `state` are ignored.
+    fn decode(
+        &self,
+        features: &Tensor,
+        _state: &DecoderState,
+        _config: &DecodingConfig,
+    ) -> Result<(Vec<AlignedToken>, DecoderState)> {
+        let logits = self.head.forward(features)?;
+        let probs = logits.exp()?;
+        let tr = self.time_ratio;
+        let blank = self.vocabulary.len();
+        let vocab_size = blank + 1;
+
+        let best_tokens = logits.argmax(D::Minus1)?.squeeze(0)?.to_vec1::<u32>()?;
+        let hypothesis = token_spans(&best_tokens, blank)
+            .into_iter()
+            .map(|(id, start, end)| {
+                let span_probs = probs.narrow(1, start, end - start)?;
+                Ok(AlignedToken::new(
+                    id,
+                    tokenizer::decode(&[id], &self.vocabulary),
+                    start as f64 * tr,
+                    end as f64 * tr - start as f64 * tr,
+                    confidence_from_span(&span_probs, vocab_size)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok((hypothesis, DecoderState::default()))
+    }
+}
+
+/// Collapses per-frame labels into `(token, start_frame, end_frame)` spans.
+///
+/// Adjacent equal labels collapse into one token, and a blank between two
+/// equal labels separates them. A token's span runs until the next token
+/// starts; the last one ends after its last non-blank frame.
+fn token_spans(labels: &[u32], blank: usize) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    // The token being built and the frame where it started.
+    let mut current: Option<(usize, usize)> = None;
+    let mut previous: Option<usize> = None;
+    for (t, &label) in labels.iter().enumerate() {
+        let label = label as usize;
+        let repeat = previous == Some(label);
+        previous = Some(label);
+        if label == blank || repeat {
+            continue;
+        }
+        if let Some((id, start)) = current {
+            spans.push((id, start, t));
+        }
+        current = Some((label, t));
+    }
+    if let Some((id, start)) = current {
+        let last_non_blank = (start..labels.len())
+            .rev()
+            .find(|&t| labels[t] as usize != blank)
+            .unwrap_or(labels.len().saturating_sub(1));
+        spans.push((id, start, last_non_blank + 1));
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_spans;
+
+    const B: u32 = 9;
+
+    #[test]
+    fn adjacent_repeats_collapse() {
+        assert_eq!(token_spans(&[1, 1, 2, 2, B], 9), vec![(1, 0, 2), (2, 2, 4)]);
+    }
+
+    #[test]
+    fn blank_separates_repeated_labels() {
+        assert_eq!(token_spans(&[1, B, 1], 9), vec![(1, 0, 2), (1, 2, 3)]);
+    }
+
+    #[test]
+    fn spans_skip_leading_blanks_and_trim_trailing_ones() {
+        assert_eq!(
+            token_spans(&[B, 3, B, B, 4, B, B], 9),
+            vec![(3, 1, 4), (4, 4, 5)]
+        );
+        assert!(token_spans(&[B, B], 9).is_empty());
+        assert!(token_spans(&[], 9).is_empty());
     }
 }

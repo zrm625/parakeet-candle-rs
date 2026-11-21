@@ -7,14 +7,15 @@
 //!   [`ParakeetModel`](parakeet::ParakeetModel) from a NeMo `config.json` and
 //!   its safetensors weights.
 //! - [`ParakeetModel::transcribe`](parakeet::ParakeetModel::transcribe)
-//!   transcribes an audio file, with optional chunking for long inputs.
-//! - [`load_audio`](parakeet::load_audio), [`AudioReader`](parakeet::AudioReader)
-//!   and [`get_logmel`](parakeet::get_logmel) prepare audio for
-//!   [`ParakeetModel::generate`](parakeet::ParakeetModel::generate) when you
-//!   drive chunking yourself.
-//! - [`ParakeetModel::transcribe_stream`](parakeet::ParakeetModel::transcribe_stream)
-//!   returns a [`StreamingParakeet`](parakeet::StreamingParakeet) for
-//!   incremental transcription with a rotating encoder cache.
+//!   transcribes an audio file held in memory, optionally in overlapping
+//!   windows described by [`Chunking`](parakeet::Chunking).
+//! - [`ParakeetModel::transcribe_file_streaming`](parakeet::ParakeetModel::transcribe_file_streaming)
+//!   reads a long file incrementally and reports tokens as they become final.
+//! - [`ParakeetModel::generate`](parakeet::ParakeetModel::generate) decodes
+//!   log-mel features from [`get_logmel`](parakeet::get_logmel).
+//! - [`ParakeetModel::stream`](parakeet::ParakeetModel::stream) returns a
+//!   [`StreamingParakeet`](parakeet::StreamingParakeet) for incremental
+//!   transcription with a rotating encoder cache.
 //!
 //! # Example
 //!
@@ -24,7 +25,7 @@
 //! ```no_run
 //! use candle::{DType, Device};
 //! use candle_nn::VarBuilder;
-//! use parakeet_candle::parakeet::{DecodingConfig, from_config_value};
+//! use parakeet_candle::parakeet::{Chunking, DecodingConfig, from_config_value};
 //!
 //! # fn main() -> anyhow::Result<()> {
 //! let device = Device::Cpu;
@@ -39,9 +40,7 @@
 //! let result = model.transcribe(
 //!     std::path::Path::new("speech.wav"),
 //!     &DecodingConfig::default(),
-//!     None, // no chunking
-//!     15.0, // overlap in seconds; used only when chunking
-//!     None, // no progress callback
+//!     Some(Chunking::new(60.0, 15.0)?), // 60 s windows, 15 s overlap
 //! )?;
 //! println!("{}", result.text);
 //! for sentence in &result.sentences {

@@ -1,0 +1,221 @@
+//! Incremental transcription with a rotating encoder cache.
+
+use candle::Result;
+
+use crate::parakeet::alignment::{
+    AlignedResult, AlignedToken, sentences_to_result, tokens_to_sentences,
+};
+use crate::parakeet::audio::get_logmel;
+use crate::parakeet::cache::RotatingConformerCache;
+use crate::parakeet::conformer::LocalContext;
+use crate::parakeet::decoder::{DecoderState, decode_frames};
+use crate::parakeet::model::{DecodingConfig, ParakeetModel};
+
+/// Settings for [`ParakeetModel::stream`]. Context sizes are in encoder
+/// frames, after subsampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamingConfig {
+    /// Frames of past context kept in the encoder cache.
+    pub left_context: usize,
+    /// Frames of lookahead per depth step.
+    pub right_context: usize,
+    /// Lookahead steps. The last `right_context * depth` frames of each
+    /// window are decoded as a draft and re-decoded when more audio arrives.
+    pub depth: usize,
+    pub attention: StreamingAttention,
+}
+
+/// Which attention window the encoder uses while streaming.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StreamingAttention {
+    /// Restrict relative-position attention to
+    /// `left_context`/`right_context` frames.
+    #[default]
+    Local,
+    /// Keep the attention the model was configured with.
+    ModelDefault,
+}
+
+/// Incremental transcription session that borrows a [`ParakeetModel`].
+///
+/// Feed audio with [`add_audio`](Self::add_audio), read the current text
+/// with [`result`](Self::result), and call [`finalize`](Self::finalize) at
+/// the end of the stream. The model is not modified.
+#[derive(Debug)]
+pub struct StreamingParakeet<'a> {
+    model: &'a mut ParakeetModel,
+    cache: Vec<RotatingConformerCache>,
+    /// Raw audio samples pending hop-alignment.
+    audio_buffer: Vec<f32>,
+    /// Raw audio samples for the carryover mel region (re-encoded with new context).
+    audio_carryover: Vec<f32>,
+    /// Leading mel frames of the next chunk that come from `audio_carryover`
+    /// only as left context for the STFT, and are not re-encoded.
+    carryover_skip: usize,
+    /// Decoder state at the end of the finalized tokens.
+    state: DecoderState,
+    finalized_tokens: Vec<AlignedToken>,
+    draft_tokens: Vec<AlignedToken>,
+    /// Encoder frames already decoded into `finalized_tokens`.
+    committed_frames: usize,
+    /// Encoder frames at the end of each window that are only drafted.
+    lookahead: usize,
+    attention_override: Option<LocalContext>,
+    decoding_config: DecodingConfig,
+}
+
+impl<'a> StreamingParakeet<'a> {
+    pub(crate) fn new(
+        model: &'a mut ParakeetModel,
+        config: StreamingConfig,
+        decoding_config: DecodingConfig,
+    ) -> Result<Self> {
+        let lookahead = config
+            .right_context
+            .checked_mul(config.depth)
+            .ok_or_else(|| {
+                candle::Error::Msg(format!(
+                    "streaming lookahead overflows: right_context {} * depth {}",
+                    config.right_context, config.depth
+                ))
+            })?;
+        let attention_override = match config.attention {
+            StreamingAttention::Local => Some(LocalContext {
+                left: config.left_context,
+                right: config.right_context,
+            }),
+            StreamingAttention::ModelDefault => None,
+        };
+        let cache = (0..model.encoder.num_layers())
+            .map(|_| RotatingConformerCache::new(config.left_context, lookahead))
+            .collect();
+        Ok(Self {
+            model,
+            cache,
+            audio_buffer: Vec::new(),
+            audio_carryover: Vec::new(),
+            carryover_skip: 0,
+            state: DecoderState::default(),
+            finalized_tokens: Vec::new(),
+            draft_tokens: Vec::new(),
+            committed_frames: 0,
+            lookahead,
+            attention_override,
+            decoding_config,
+        })
+    }
+
+    pub fn add_audio(&mut self, audio: &[f32]) -> Result<()> {
+        self.audio_buffer.extend_from_slice(audio);
+        let pre = &self.model.preprocessor;
+        let subsampling = self.model.subsampling_factor;
+
+        let hop = pre.hop_length();
+        let usable = self.audio_buffer.len() / hop * hop;
+        if usable == 0 {
+            return Ok(());
+        }
+
+        // Normalize the carryover and new audio together to avoid a discontinuity at the chunk boundary.
+        let mut full_audio = std::mem::take(&mut self.audio_carryover);
+        full_audio.extend_from_slice(&self.audio_buffer[..usable]);
+        self.audio_buffer.drain(0..usable);
+
+        // Drop the mel frames that only exist to give the carryover frames
+        // real audio on their left (see below).
+        let mel = get_logmel(&full_audio, pre, &self.model.device)?;
+        let skip = self.carryover_skip.min(mel.dims3()?.1);
+        let mel = mel.narrow(1, skip, mel.dims3()?.1 - skip)?;
+        let total_mel = mel.dims3()?.1;
+        let usable_mel = (total_mel / subsampling) * subsampling;
+        if usable_mel == 0 {
+            self.audio_carryover = full_audio;
+            return Ok(());
+        }
+        let mel_in = mel.narrow(1, 0, usable_mel)?;
+
+        let (features, lengths) = self.model.encoder.forward_with_cache(
+            &mel_in,
+            &mut self.cache,
+            self.attention_override,
+        )?;
+
+        let length = lengths.to_vec1::<i64>()?[0] as usize;
+        if length == 0 {
+            self.audio_carryover = full_audio;
+            return Ok(());
+        }
+
+        let leftover_mel = total_mel - length * subsampling;
+        let drop = self.lookahead.min(length);
+        let keep_mel = drop * subsampling + leftover_mel;
+
+        // Re-encode the last `keep_mel` frames next time. Mel frame `t` of
+        // `full_audio` reads samples from `t * hop - n_fft / 2`, so keep
+        // enough whole hops before the first kept frame for it to see real
+        // audio instead of padding, and skip those frames next time. Whole
+        // hops keep the recomputed frames on the same sample grid.
+        let first_kept = skip + total_mel - keep_mel;
+        let start_frame = first_kept.saturating_sub((pre.n_fft / 2).div_ceil(hop));
+        self.audio_carryover = full_audio[start_frame * hop..].to_vec();
+        self.carryover_skip = first_kept - start_frame;
+
+        let finalized_length = length - drop;
+        let draft_length = features.dims3()?.1 - finalized_length;
+        let decoder = self.model.decoder.as_ref();
+        let (mut finalized, mut state) = decode_frames(
+            decoder,
+            &features.narrow(1, 0, finalized_length)?,
+            &self.state,
+            &self.decoding_config,
+        )?;
+        if finalized.is_empty() {
+            state.forget_last_token();
+        }
+        let (mut draft, _) = decode_frames(
+            decoder,
+            &features.narrow(1, finalized_length, draft_length)?,
+            &state,
+            &self.decoding_config,
+        )?;
+
+        // The decoder times tokens from the first frame it sees, which is the
+        // first frame not yet committed. Shift them to stream time.
+        let frame_secs = (subsampling * hop) as f64 / pre.sample_rate as f64;
+        shift_tokens(&mut finalized, self.committed_frames as f64 * frame_secs);
+        shift_tokens(
+            &mut draft,
+            (self.committed_frames + finalized_length) as f64 * frame_secs,
+        );
+        self.committed_frames += finalized_length;
+        self.state = state;
+        self.finalized_tokens.extend(finalized);
+        self.draft_tokens = draft;
+        Ok(())
+    }
+
+    pub fn result(&self) -> AlignedResult {
+        let mut tokens = self.finalized_tokens.clone();
+        tokens.extend(self.draft_tokens.clone());
+        sentences_to_result(&tokens_to_sentences(
+            &tokens,
+            &self.decoding_config.sentence,
+        ))
+    }
+
+    /// Signal end of audio stream. Promotes all remaining draft tokens to finalized.
+    pub fn finalize(&mut self) {
+        self.finalized_tokens.append(&mut self.draft_tokens);
+    }
+
+    pub fn finalized_count(&self) -> usize {
+        self.finalized_tokens.len()
+    }
+}
+
+fn shift_tokens(tokens: &mut [AlignedToken], secs: f64) {
+    for token in tokens {
+        token.start += secs;
+        token.end = token.start + token.duration;
+    }
+}

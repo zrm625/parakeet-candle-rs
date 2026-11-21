@@ -20,8 +20,8 @@ use candle::{DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use hf_hub::{HFClientSync, split_id};
 use parakeet_candle::parakeet::{
-    AlignedResult, AlignedToken, Beam, Decoding, DecodingConfig, ParakeetModel, PreprocessArgs,
-    from_config_value, get_logmel, load_audio,
+    AlignedResult, AlignedToken, Architecture, Beam, Decoding, DecodingConfig, ParakeetModel,
+    PreprocessArgs, StreamingAttention, StreamingConfig, from_config_value, get_logmel, load_audio,
 };
 use serde::Deserialize;
 
@@ -325,8 +325,9 @@ fn encoder_matches_reference() {
     let tensors = tensors();
     let mut model = load_model(&reference);
     assert!(
-        matches!(model, ParakeetModel::Tdt(_)),
-        "fixtures are for a TDT model, got {model:?}"
+        model.architecture() == Architecture::Tdt,
+        "fixtures are for a TDT model, got {:?}",
+        model.architecture()
     );
 
     let mel = tensor(&tensors, "mel_f16");
@@ -436,8 +437,6 @@ fn transcribe_file_matches_reference() {
             &fixture_dir().join(&reference.audio.file),
             &DecodingConfig::default(),
             None,
-            15.0,
-            None,
         )
         .unwrap();
     let stock = &reference.parakeet_mlx_l1_magnitude;
@@ -457,8 +456,13 @@ fn stream_clip(
     s: &StreamingRef,
 ) -> candle::Result<AlignedResult> {
     let chunk = (s.chunk_seconds * sample_rate as f64) as usize;
-    let mut stream =
-        model.transcribe_stream(s.context_size, s.depth, false, DecodingConfig::default());
+    let config = StreamingConfig {
+        left_context: s.context_size.0,
+        right_context: s.context_size.1,
+        depth: s.depth,
+        attention: StreamingAttention::Local,
+    };
+    let mut stream = model.stream(config, DecodingConfig::default())?;
     for samples in audio.chunks(chunk) {
         stream.add_audio(samples)?;
     }
@@ -572,8 +576,8 @@ fn streaming_close_to_offline() {
         })
         .collect();
 
-    // Dropping the stream restores full attention, so offline decoding after
-    // streaming must be unaffected.
+    // Streaming never modifies the model, so offline decoding after streaming
+    // must be unaffected.
     let mel = get_logmel(&audio, model.preprocessor_config(), &Device::Cpu).unwrap();
     let after = model.generate(&mel, &DecodingConfig::default()).unwrap();
     assert_eq!(
