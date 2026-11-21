@@ -1,9 +1,39 @@
 use candle::{Result, Tensor};
 
 pub trait CacheLike {
-    fn offset(&self) -> usize;
+    /// Number of key/value frames held from earlier chunks. A chunk's keys
+    /// are these frames followed by the chunk itself.
+    fn cached_len(&self) -> usize;
     fn update_and_fetch_kv(&mut self, keys: Tensor, values: Tensor) -> Result<(Tensor, Tensor)>;
     fn update_and_fetch_conv(&mut self, x: &Tensor, padding: usize) -> Result<Tensor>;
+}
+
+/// Builds the depthwise-conv input for one streamed chunk and the history for
+/// the next one.
+///
+/// The input is `padding` frames of history (zeros before the first chunk),
+/// then `x`, then `padding` zeros, matching the symmetric padding of the
+/// non-streaming path. The returned history is the `padding` frames that end
+/// at `committed`: the next chunk starts there, because frames after it are
+/// re-encoded.
+fn conv_input_and_history(
+    history: Option<&Tensor>,
+    x: &Tensor,
+    padding: usize,
+    committed: usize,
+) -> Result<(Tensor, Tensor)> {
+    let (b, _, d) = x.dims3()?;
+    let history = match history {
+        Some(h) => h.clone(),
+        None => Tensor::zeros((b, padding, d), x.dtype(), x.device())?,
+    };
+    let with_history = Tensor::cat(&[&history, x], 1)?;
+    let next_history = with_history.narrow(1, committed, padding)?;
+    Ok((with_history.pad_with_zeros(1, 0, padding)?, next_history))
+}
+
+fn cached_len(keys: Option<&Tensor>) -> usize {
+    keys.map_or(0, |k| k.dim(2).unwrap_or(0))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -11,7 +41,6 @@ pub struct ConformerCache {
     pub keys: Option<Tensor>,
     pub values: Option<Tensor>,
     pub conv: Option<Tensor>,
-    pub offset: usize,
 }
 
 impl ConformerCache {
@@ -20,7 +49,6 @@ impl ConformerCache {
             keys: None,
             values: None,
             conv: None,
-            offset: 0,
         }
     }
 
@@ -29,7 +57,6 @@ impl ConformerCache {
         keys: Tensor,
         values: Tensor,
     ) -> Result<(Tensor, Tensor)> {
-        let (_, _, s, _) = keys.dims4()?;
         if let (Some(k), Some(v)) = (&self.keys, &self.values) {
             let new_k = Tensor::cat(&[k, &keys], 2)?;
             let new_v = Tensor::cat(&[v, &values], 2)?;
@@ -39,7 +66,6 @@ impl ConformerCache {
             self.keys = Some(keys);
             self.values = Some(values);
         }
-        self.offset += s;
         Ok((
             self.keys.as_ref().unwrap().clone(),
             self.values.as_ref().unwrap().clone(),
@@ -50,35 +76,16 @@ impl ConformerCache {
         if padding == 0 {
             return Ok(x.clone());
         }
-        let (_, s, _) = x.dims3()?;
-        let device = x.device();
-        let dtype = x.dtype();
-
-        let conv_cache = if let Some(cache) = &self.conv {
-            cache.clone()
-        } else {
-            Tensor::zeros((x.dims3()?.0, padding, x.dims3()?.2), dtype, device)?
-        };
-
-        let tokens_to_cache = padding.min(s);
-        let cache_update = x.narrow(1, s - tokens_to_cache, tokens_to_cache)?;
-        let new_cache = if tokens_to_cache < padding {
-            let trimmed = conv_cache.narrow(1, tokens_to_cache, padding - tokens_to_cache)?;
-            Tensor::cat(&[&trimmed, &cache_update], 1)?
-        } else {
-            cache_update
-        };
-
-        self.conv = Some(new_cache.clone());
-        // Causal: prepend cached left context, no right-padding
-        let result = Tensor::cat(&[&new_cache, x], 1)?;
-        Ok(result)
+        let s = x.dims3()?.1;
+        let (input, history) = conv_input_and_history(self.conv.as_ref(), x, padding, s)?;
+        self.conv = Some(history);
+        Ok(input)
     }
 }
 
 impl CacheLike for ConformerCache {
-    fn offset(&self) -> usize {
-        self.offset
+    fn cached_len(&self) -> usize {
+        cached_len(self.keys.as_ref())
     }
 
     fn update_and_fetch_kv(&mut self, keys: Tensor, values: Tensor) -> Result<(Tensor, Tensor)> {
@@ -95,7 +102,6 @@ pub struct RotatingConformerCache {
     pub keys: Option<Tensor>,
     pub values: Option<Tensor>,
     pub conv: Option<Tensor>,
-    pub offset: usize,
     capacity: usize,
     cache_drop_size: usize,
 }
@@ -106,7 +112,6 @@ impl RotatingConformerCache {
             keys: None,
             values: None,
             conv: None,
-            offset: 0,
             capacity,
             cache_drop_size,
         }
@@ -161,7 +166,6 @@ impl RotatingConformerCache {
 
         self.keys = Some(new_kv.0);
         self.values = Some(new_kv.1);
-        self.offset += to_cache;
 
         let k_out = if let Some(k) = &prev_keys {
             Tensor::cat(&[k, &keys], 2)?
@@ -181,39 +185,21 @@ impl RotatingConformerCache {
         if padding == 0 {
             return Ok(x.clone());
         }
-
-        let (_, s, _) = x.dims3()?;
-        let device = x.device();
-        let dtype = x.dtype();
-
-        let conv_cache = if let Some(cache) = &self.conv {
-            cache.clone()
-        } else {
-            Tensor::zeros((x.dims3()?.0, padding, x.dims3()?.2), dtype, device)?
-        };
-
-        let mut new_cache = conv_cache;
-        if s > self.cache_drop_size {
-            let tokens_to_cache = padding.min(s - self.cache_drop_size);
-            let cache_update = x.narrow(1, s - tokens_to_cache, tokens_to_cache)?;
-            new_cache = if tokens_to_cache < padding {
-                let trimmed = new_cache.narrow(1, tokens_to_cache, padding - tokens_to_cache)?;
-                Tensor::cat(&[&trimmed, &cache_update], 1)?
-            } else {
-                cache_update
-            };
-        }
-
-        self.conv = Some(new_cache.clone());
-        // Causal: prepend cached left context, no right-padding
-        let result = Tensor::cat(&[&new_cache, x], 1)?;
-        Ok(result)
+        let s = x.dims3()?.1;
+        let (input, history) = conv_input_and_history(
+            self.conv.as_ref(),
+            x,
+            padding,
+            s.saturating_sub(self.cache_drop_size),
+        )?;
+        self.conv = Some(history);
+        Ok(input)
     }
 }
 
 impl CacheLike for RotatingConformerCache {
-    fn offset(&self) -> usize {
-        self.offset
+    fn cached_len(&self) -> usize {
+        cached_len(self.keys.as_ref())
     }
 
     fn update_and_fetch_kv(&mut self, keys: Tensor, values: Tensor) -> Result<(Tensor, Tensor)> {
@@ -222,5 +208,72 @@ impl CacheLike for RotatingConformerCache {
 
     fn update_and_fetch_conv(&mut self, x: &Tensor, padding: usize) -> Result<Tensor> {
         RotatingConformerCache::update_and_fetch_conv(self, x, padding)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle::Device;
+
+    fn frames(values: &[f32]) -> Tensor {
+        Tensor::from_slice(values, (1, values.len(), 1), &Device::Cpu).unwrap()
+    }
+
+    fn values(t: &Tensor) -> Vec<f32> {
+        t.flatten_all().unwrap().to_vec1().unwrap()
+    }
+
+    #[test]
+    fn conv_cache_left_context_is_previous_chunk() {
+        let mut cache = ConformerCache::default();
+        let first = cache
+            .update_and_fetch_conv(&frames(&[1., 2., 3.]), 2)
+            .unwrap();
+        assert_eq!(values(&first), [0., 0., 1., 2., 3., 0., 0.]);
+        let second = cache.update_and_fetch_conv(&frames(&[4.]), 2).unwrap();
+        assert_eq!(values(&second), [2., 3., 4., 0., 0.]);
+        let third = cache.update_and_fetch_conv(&frames(&[5., 6.]), 2).unwrap();
+        assert_eq!(values(&third), [3., 4., 5., 6., 0., 0.]);
+    }
+
+    /// With a drop size, the last `drop` frames of each chunk are encoded
+    /// again in the next chunk, so the history must end before them.
+    #[test]
+    fn rotating_conv_cache_history_ends_at_committed_frames() {
+        let mut cache = RotatingConformerCache::new(16, 2);
+        let first = cache
+            .update_and_fetch_conv(&frames(&[1., 2., 3., 4.]), 1)
+            .unwrap();
+        assert_eq!(values(&first), [0., 1., 2., 3., 4., 0.]);
+        // Frames 3 and 4 were not committed and come again.
+        let second = cache
+            .update_and_fetch_conv(&frames(&[3., 4., 5.]), 1)
+            .unwrap();
+        assert_eq!(values(&second), [2., 3., 4., 5., 0.]);
+        // Only frame 3 was committed this time; a chunk shorter than the drop
+        // size commits nothing and leaves the history alone.
+        let third = cache.update_and_fetch_conv(&frames(&[4., 5.]), 1).unwrap();
+        assert_eq!(values(&third), [3., 4., 5., 0.]);
+        let fourth = cache
+            .update_and_fetch_conv(&frames(&[4., 5., 6.]), 1)
+            .unwrap();
+        assert_eq!(values(&fourth), [3., 4., 5., 6., 0.]);
+    }
+
+    /// The attention mask and positional encoding are sized from
+    /// `cached_len`, so it must count the frames the cache holds, not every
+    /// frame ever cached.
+    #[test]
+    fn rotating_cached_len_stops_at_capacity() {
+        let mut cache = RotatingConformerCache::new(4, 1);
+        let kv = |s: usize| Tensor::zeros((1, 1, s, 2), candle::DType::F32, &Device::Cpu).unwrap();
+        assert_eq!(cache.cached_len(), 0);
+        let (k, _) = cache.update_and_fetch_kv(kv(3), kv(3)).unwrap();
+        assert_eq!((k.dim(2).unwrap(), cache.cached_len()), (3, 2));
+        let (k, _) = cache.update_and_fetch_kv(kv(3), kv(3)).unwrap();
+        assert_eq!((k.dim(2).unwrap(), cache.cached_len()), (5, 4));
+        let (k, _) = cache.update_and_fetch_kv(kv(3), kv(3)).unwrap();
+        assert_eq!((k.dim(2).unwrap(), cache.cached_len()), (7, 4));
     }
 }
