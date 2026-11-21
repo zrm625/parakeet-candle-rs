@@ -1321,10 +1321,15 @@ pub struct StreamingParakeet<'a> {
     audio_buffer: Vec<f32>,
     /// Raw audio samples for the carryover mel region (re-encoded with new context).
     audio_carryover: Vec<f32>,
+    /// Leading mel frames of the next chunk that come from `audio_carryover`
+    /// only as left context for the STFT, and are not re-encoded.
+    carryover_skip: usize,
     decoder_hidden: Option<(Tensor, Tensor)>,
     last_token: Option<usize>,
     finalized_tokens: Vec<AlignedToken>,
     draft_tokens: Vec<AlignedToken>,
+    /// Encoder frames already decoded into `finalized_tokens`.
+    committed_frames: usize,
     context_size: (usize, usize),
     depth: usize,
     decoding_config: DecodingConfig,
@@ -1353,10 +1358,12 @@ impl<'a> StreamingParakeet<'a> {
             cache,
             audio_buffer: Vec::new(),
             audio_carryover: Vec::new(),
+            carryover_skip: 0,
             decoder_hidden: None,
             last_token: None,
             finalized_tokens: Vec::new(),
             draft_tokens: Vec::new(),
+            committed_frames: 0,
             context_size,
             depth,
             decoding_config,
@@ -1380,7 +1387,11 @@ impl<'a> StreamingParakeet<'a> {
         full_audio.extend_from_slice(&self.audio_buffer[..usable]);
         self.audio_buffer.drain(0..usable);
 
+        // Drop the mel frames that only exist to give the carryover frames
+        // real audio on their left (see below).
         let mel = get_logmel(&full_audio, &pre, self.model.device())?;
+        let skip = self.carryover_skip.min(mel.dims3()?.1);
+        let mel = mel.narrow(1, skip, mel.dims3()?.1 - skip)?;
         let total_mel = mel.dims3()?.1;
         let usable_mel = (total_mel / enc.subsampling_factor) * enc.subsampling_factor;
         if usable_mel == 0 {
@@ -1403,17 +1414,21 @@ impl<'a> StreamingParakeet<'a> {
         let drop = (self.context_size.1 * self.depth).min(length);
         let keep_mel = drop * enc.subsampling_factor + leftover_mel;
 
-        // Keep one extra analysis window to recompute the carryover mel frames.
-        let keep_audio_start = full_audio
-            .len()
-            .saturating_sub(keep_mel * hop + pre.win_length());
-        self.audio_carryover = full_audio[keep_audio_start..].to_vec();
+        // Re-encode the last `keep_mel` frames next time. Mel frame `t` of
+        // `full_audio` reads samples from `t * hop - n_fft / 2`, so keep
+        // enough whole hops before the first kept frame for it to see real
+        // audio instead of padding, and skip those frames next time. Whole
+        // hops keep the recomputed frames on the same sample grid.
+        let first_kept = skip + total_mel - keep_mel;
+        let start_frame = first_kept.saturating_sub((pre.n_fft / 2).div_ceil(hop));
+        self.audio_carryover = full_audio[start_frame * hop..].to_vec();
+        self.carryover_skip = first_kept - start_frame;
 
         let finalized_length = length - drop;
 
-        match &mut self.model {
+        let (mut finalized, mut draft) = match &mut self.model {
             ParakeetModelRef::Tdt(model) => {
-                let (finalized, state) = model.decode(
+                let (mut finalized, state) = model.decode(
                     &features,
                     Some(&Tensor::from_vec(
                         vec![finalized_length as i64],
@@ -1429,7 +1444,7 @@ impl<'a> StreamingParakeet<'a> {
                 self.last_token = finalized[0].last().map(|t| t.id);
 
                 let draft_len = features.dims3()?.1 - finalized_length;
-                let (draft, _) = model.decode(
+                let (mut draft, _) = model.decode(
                     &features.narrow(1, finalized_length, draft_len)?,
                     Some(&Tensor::from_vec(
                         vec![draft_len as i64],
@@ -1441,11 +1456,10 @@ impl<'a> StreamingParakeet<'a> {
                     &self.decoding_config,
                 )?;
 
-                self.finalized_tokens.extend(finalized[0].clone());
-                self.draft_tokens = draft[0].clone();
+                (finalized.swap_remove(0), draft.swap_remove(0))
             }
             ParakeetModelRef::Rnnt(model) => {
-                let (finalized, state) = model.decode(
+                let (mut finalized, state) = model.decode(
                     &features,
                     Some(&Tensor::from_vec(
                         vec![finalized_length as i64],
@@ -1460,7 +1474,7 @@ impl<'a> StreamingParakeet<'a> {
                 self.last_token = finalized[0].last().map(|t| t.id);
 
                 let draft_len = features.dims3()?.1 - finalized_length;
-                let (draft, _) = model.decode(
+                let (mut draft, _) = model.decode(
                     &features.narrow(1, finalized_length, draft_len)?,
                     Some(&Tensor::from_vec(
                         vec![draft_len as i64],
@@ -1471,24 +1485,34 @@ impl<'a> StreamingParakeet<'a> {
                     Some(vec![self.decoder_hidden.clone()]),
                 )?;
 
-                self.finalized_tokens.extend(finalized[0].clone());
-                self.draft_tokens = draft[0].clone();
+                (finalized.swap_remove(0), draft.swap_remove(0))
             }
             ParakeetModelRef::Ctc(model) => {
-                let finalized = model.decode(
+                let mut finalized = model.decode(
                     &features,
                     &Tensor::from_vec(vec![finalized_length as i64], (1,), features.device())?,
                 )?;
                 let draft_len = features.dims3()?.1 - finalized_length;
-                let draft = model.decode(
+                let mut draft = model.decode(
                     &features.narrow(1, finalized_length, draft_len)?,
                     &Tensor::from_vec(vec![draft_len as i64], (1,), features.device())?,
                 )?;
 
-                self.finalized_tokens.extend(finalized[0].clone());
-                self.draft_tokens = draft[0].clone();
+                (finalized.swap_remove(0), draft.swap_remove(0))
             }
-        }
+        };
+
+        // The decoders time tokens from the first frame of `features`, which
+        // is the first frame not yet committed. Shift them to stream time.
+        let frame_secs = (enc.subsampling_factor * hop) as f64 / pre.sample_rate as f64;
+        shift_tokens(&mut finalized, self.committed_frames as f64 * frame_secs);
+        shift_tokens(
+            &mut draft,
+            (self.committed_frames + finalized_length) as f64 * frame_secs,
+        );
+        self.committed_frames += finalized_length;
+        self.finalized_tokens.extend(finalized);
+        self.draft_tokens = draft;
 
         Ok(())
     }
@@ -1509,6 +1533,13 @@ impl<'a> StreamingParakeet<'a> {
 
     pub fn finalized_count(&self) -> usize {
         self.finalized_tokens.len()
+    }
+}
+
+fn shift_tokens(tokens: &mut [AlignedToken], secs: f64) {
+    for token in tokens {
+        token.start += secs;
+        token.end = token.start + token.duration;
     }
 }
 

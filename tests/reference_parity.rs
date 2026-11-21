@@ -7,10 +7,8 @@
 //! Tests that need the model weights are `#[ignore]`d. Run them with:
 //!
 //! ```sh
-//! cargo test --release --test reference_parity -- --ignored --skip known_bug --nocapture
+//! cargo test --release --test reference_parity -- --ignored --nocapture
 //! ```
-//!
-//! `known_bug_*` tests reproduce reported bugs and fail until those are fixed.
 //!
 //! The first run downloads `mlx-community/parakeet-tdt-0.6b-v3` (about 2.5 GB)
 //! at the revision the fixtures were generated from.
@@ -529,25 +527,44 @@ fn check_streaming(
             .map(|t| (t.text.as_str(), t.start, t.duration))
             .collect::<Vec<_>>()
     );
-    (rust_edits > mlx_edits + 1)
-        .then(|| format!("{label}: Rust {rust_edits} word edits vs parakeet-mlx {mlx_edits}"))
+    if rust_edits > mlx_edits + 1 {
+        return Some(format!(
+            "{label}: Rust {rust_edits} word edits vs parakeet-mlx {mlx_edits}"
+        ));
+    }
+
+    // Timestamps must be in stream time: in order and inside the clip.
+    // parakeet-mlx restarts them at zero for every chunk once frames are
+    // committed, so its streaming timestamps are not a usable reference.
+    let clip_end = reference.audio.num_samples as f64 / reference.audio.sample_rate as f64;
+    let mut previous = 0.0;
+    for t in result.iter_tokens() {
+        if t.start + TIME_ABS < previous || t.end > clip_end + TIME_ABS {
+            return Some(format!(
+                "{label}: token {:?} at {}..{} s is out of order or past the {clip_end} s clip",
+                t.text, t.start, t.end
+            ));
+        }
+        previous = t.start;
+    }
+    None
 }
 
-/// Streams the clip in 0.5 s chunks with contexts whose left side (in
-/// encoder frames) covers the whole 88-frame clip, so the rotating KV cache
-/// never wraps:
+/// Streams the clip in 0.5 s chunks with three contexts (in encoder frames;
+/// the clip is 88 frames):
 ///
 /// - (256, 256), the parakeet-mlx default. Every frame stays in the draft
 ///   region, so each chunk re-encodes the clip so far.
 /// - (128, 16). Frames older than 16 are committed, which exercises the
 ///   KV and conv caches across chunks.
+/// - (64, 16). The rotating KV cache fills and wraps partway through.
 #[test]
 #[ignore = "needs model weights from the Hugging Face Hub"]
 fn streaming_close_to_offline() {
     let reference = reference();
     let audio = clip(&reference);
     let mut model = load_model(&reference);
-    let failures: Vec<String> = [(256, 256), (128, 16)]
+    let failures: Vec<String> = [(256, 256), (128, 16), (64, 16)]
         .into_iter()
         .filter_map(|context| {
             check_streaming(
@@ -573,25 +590,4 @@ fn streaming_close_to_offline() {
         "streaming failures:\n{}",
         failures.join("\n")
     );
-}
-
-/// Known bug, expected to fail until fixed: once more frames than the left
-/// context (64) have been cached, `add_audio` fails with a shape mismatch.
-/// The local-attention mask is sized from `cache.offset()`, which counts every
-/// frame ever cached, while `RotatingConformerCache` keeps at most `capacity`
-/// frames. The documented command skips this test; run it on its own with:
-///
-/// ```sh
-/// cargo test --release --test reference_parity -- --ignored known_bug
-/// ```
-#[test]
-#[ignore = "known bug: streaming fails once the rotating KV cache wraps"]
-fn known_bug_streaming_cache_wrap() {
-    let reference = reference();
-    let audio = clip(&reference);
-    let mut model = load_model(&reference);
-    let s = streaming_config(&reference, (64, 16));
-    if let Some(failure) = check_streaming(&mut model, &reference, &audio, s) {
-        panic!("{failure}");
-    }
 }

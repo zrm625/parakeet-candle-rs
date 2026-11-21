@@ -55,11 +55,8 @@ The audio and log-mel tests run with `cargo test`. The model tests need the
 weights (about 2.5 GB, downloaded once into the Hugging Face cache):
 
 ```sh
-cargo test --release --test reference_parity -- --ignored --skip known_bug --nocapture
+cargo test --release --test reference_parity -- --ignored --nocapture
 ```
-
-`known_bug_streaming_cache_wrap` reproduces a reported bug and fails until it
-is fixed. Run it on its own with `-- --ignored known_bug`.
 
 ## Regenerate the fixtures
 
