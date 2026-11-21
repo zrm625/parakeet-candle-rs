@@ -781,6 +781,71 @@ impl ParakeetTdt {
     }
 }
 
+/// Chunk length and per-chunk advance for a chunked pass, in samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkWindow {
+    pub chunk_samples: usize,
+    pub advance: usize,
+}
+
+/// Converts chunk and overlap durations to a validated [`ChunkWindow`].
+///
+/// Fails unless:
+/// - both durations are finite, `chunk_duration > 0`, and `overlap_duration >= 0`;
+/// - both durations fit in a `usize` sample count at `pre.sample_rate`;
+/// - the chunk is at least one hop (`pre.hop_length()`) long, so each chunk
+///   reaches the model;
+/// - the overlap is shorter than the chunk after conversion to samples, so each
+///   chunk advances. A zero advance would re-process the same chunk forever.
+pub fn chunk_window(
+    chunk_duration: f64,
+    overlap_duration: f64,
+    pre: &PreprocessArgs,
+) -> Result<ChunkWindow> {
+    if !chunk_duration.is_finite() || chunk_duration <= 0.0 {
+        return Err(candle::Error::Msg(format!(
+            "chunk_duration must be a positive number of seconds, got {chunk_duration}"
+        )));
+    }
+    if !overlap_duration.is_finite() || overlap_duration < 0.0 {
+        return Err(candle::Error::Msg(format!(
+            "overlap_duration must be a non-negative number of seconds, got {overlap_duration}"
+        )));
+    }
+    let to_samples = |name: &str, secs: f64| -> Result<usize> {
+        let samples = secs * pre.sample_rate as f64;
+        if !samples.is_finite() || samples >= usize::MAX as f64 {
+            return Err(candle::Error::Msg(format!(
+                "{name} ({secs}s) is too large to convert to samples at {} Hz",
+                pre.sample_rate
+            )));
+        }
+        Ok(samples as usize)
+    };
+    let chunk_samples = to_samples("chunk_duration", chunk_duration)?;
+    let overlap_samples = to_samples("overlap_duration", overlap_duration)?;
+    let hop = pre.hop_length();
+    if chunk_samples < hop {
+        return Err(candle::Error::Msg(format!(
+            "chunk_duration ({chunk_duration}s) is {chunk_samples} samples, \
+             shorter than one {hop}-sample hop at {} Hz",
+            pre.sample_rate
+        )));
+    }
+    if overlap_samples >= chunk_samples {
+        return Err(candle::Error::Msg(format!(
+            "overlap_duration ({overlap_duration}s) must be shorter than \
+             chunk_duration ({chunk_duration}s) after conversion to samples at {} Hz \
+             ({overlap_samples} >= {chunk_samples})",
+            pre.sample_rate
+        )));
+    }
+    Ok(ChunkWindow {
+        chunk_samples,
+        advance: chunk_samples - overlap_samples,
+    })
+}
+
 struct TranscribeParams<'a> {
     audio: &'a [f32],
     device: &'a Device,
@@ -811,14 +876,16 @@ where
     }
 
     let chunk_duration = chunk_duration.unwrap();
+    let ChunkWindow {
+        chunk_samples,
+        advance,
+    } = chunk_window(chunk_duration, overlap_duration, pre)?;
     let audio_len_sec = audio.len() as f64 / pre.sample_rate as f64;
     if audio_len_sec <= chunk_duration {
         let mel = get_logmel(audio, pre, device)?;
         return generate(&mel, config);
     }
 
-    let chunk_samples = (chunk_duration * pre.sample_rate as f64) as usize;
-    let overlap_samples = (overlap_duration * pre.sample_rate as f64) as usize;
     let mut all_tokens = Vec::new();
 
     let mut start = 0usize;
@@ -863,7 +930,7 @@ where
         if end == audio.len() {
             break;
         }
-        start += chunk_samples.saturating_sub(overlap_samples);
+        start += advance;
     }
 
     Ok(sentences_to_result(&tokens_to_sentences(
@@ -1556,6 +1623,101 @@ impl Drop for StreamingParakeet<'_> {
 mod tests {
     use super::*;
     use candle::{DType, Device, Tensor};
+
+    fn test_pre() -> PreprocessArgs {
+        // 16 kHz with a 10 ms stride: hop_length() == 160.
+        serde_json::from_value(serde_json::json!({
+            "sample_rate": 16000,
+            "normalize": "per_feature",
+            "window_size": 0.025,
+            "window_stride": 0.01,
+            "window": "hann",
+            "features": 128,
+            "n_fft": 512,
+            "dither": 0.0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn chunk_window_rejects_overlap_not_shorter_than_chunk() {
+        // The default --overlap-duration is 15; --chunk-duration 10 used to hang.
+        let pre = test_pre();
+        assert!(chunk_window(10.0, 15.0, &pre).is_err());
+        assert!(chunk_window(10.0, 10.0, &pre).is_err());
+        // Shorter in seconds, but both round to 160000 samples.
+        assert!(chunk_window(10.00001, 10.0, &pre).is_err());
+    }
+
+    #[test]
+    fn chunk_window_rejects_invalid_durations() {
+        let pre = test_pre();
+        assert!(chunk_window(0.0, 0.0, &pre).is_err());
+        assert!(chunk_window(-1.0, 0.0, &pre).is_err());
+        assert!(chunk_window(f64::NAN, 0.0, &pre).is_err());
+        assert!(chunk_window(10.0, -1.0, &pre).is_err());
+        assert!(chunk_window(10.0, f64::INFINITY, &pre).is_err());
+    }
+
+    #[test]
+    fn chunk_window_rejects_unrepresentable_sample_counts() {
+        let pre = test_pre();
+        assert!(chunk_window(1e308, 15.0, &pre).is_err());
+        assert!(chunk_window(1e300, 0.0, &pre).is_err());
+    }
+
+    #[test]
+    fn chunk_window_requires_one_hop() {
+        let pre = test_pre();
+        // 79 and 80 samples are shorter than the 160-sample hop.
+        assert!(chunk_window(79.0 / 16_000.0, 0.0, &pre).is_err());
+        assert!(chunk_window(80.0 / 16_000.0, 0.0, &pre).is_err());
+        assert_eq!(
+            chunk_window(160.0 / 16_000.0, 0.0, &pre).unwrap(),
+            ChunkWindow {
+                chunk_samples: 160,
+                advance: 160
+            }
+        );
+    }
+
+    #[test]
+    fn chunk_window_advance_is_chunk_minus_overlap() {
+        let pre = test_pre();
+        assert_eq!(
+            chunk_window(30.0, 15.0, &pre).unwrap(),
+            ChunkWindow {
+                chunk_samples: 480_000,
+                advance: 240_000
+            }
+        );
+    }
+
+    #[test]
+    fn transcribe_with_audio_rejects_overlap_before_looping() {
+        let pre = test_pre();
+        let audio = vec![0.0f32; 16_000 * 20];
+        let config = DecodingConfig::default();
+        let mut calls = 0usize;
+        let mut generate = |_: &Tensor, _: &DecodingConfig| -> Result<AlignedResult> {
+            calls += 1;
+            Err(candle::Error::Msg("generate must not run".to_string()))
+        };
+        let result = transcribe_with_audio(
+            TranscribeParams {
+                audio: &audio,
+                device: &Device::Cpu,
+                pre: &pre,
+                config: &config,
+                chunk_duration: Some(10.0),
+                overlap_duration: 15.0,
+                chunk_callback: None,
+            },
+            &mut generate,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 0);
+    }
 
     #[test]
     fn confidence_from_logits_uniform_distribution() {
