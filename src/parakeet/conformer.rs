@@ -9,40 +9,30 @@ use crate::parakeet::attention::{
 use crate::parakeet::cache::{CacheLike, ConformerCache};
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct ConformerArgs {
-    pub feat_in: usize,
-    pub n_layers: usize,
-    pub d_model: usize,
-    pub n_heads: usize,
-    pub ff_expansion_factor: usize,
-    pub subsampling_factor: usize,
-    pub self_attention_model: String,
-    pub subsampling: String,
-    pub conv_kernel_size: usize,
-    pub subsampling_conv_channels: usize,
-    pub pos_emb_max_len: usize,
+pub(crate) struct ConformerArgs {
+    pub(crate) feat_in: usize,
+    pub(crate) n_layers: usize,
+    pub(crate) d_model: usize,
+    pub(crate) n_heads: usize,
+    pub(crate) ff_expansion_factor: usize,
+    pub(crate) subsampling_factor: usize,
+    pub(crate) self_attention_model: String,
+    pub(crate) subsampling: String,
+    pub(crate) conv_kernel_size: usize,
+    pub(crate) subsampling_conv_channels: usize,
+    pub(crate) pos_emb_max_len: usize,
     #[serde(default)]
-    pub causal_downsampling: bool,
+    pub(crate) causal_downsampling: bool,
     #[serde(default = "default_true")]
-    pub use_bias: bool,
+    pub(crate) use_bias: bool,
     #[serde(default)]
-    pub xscaling: bool,
+    pub(crate) xscaling: bool,
     #[serde(default)]
-    pub pos_bias_u: Option<Vec<f32>>,
-    #[serde(default)]
-    pub pos_bias_v: Option<Vec<f32>>,
-    #[serde(default = "default_subsampling_conv_chunking_factor")]
-    pub subsampling_conv_chunking_factor: isize,
-    #[serde(default)]
-    pub att_context_size: Option<Vec<i64>>,
+    pub(crate) att_context_size: Option<Vec<i64>>,
 }
 
 fn default_true() -> bool {
     true
-}
-
-fn default_subsampling_conv_chunking_factor() -> isize {
-    1
 }
 
 // Treat any load error as a missing tensor so callers can try a fallback.
@@ -573,15 +563,14 @@ enum PreEncode {
 }
 
 #[derive(Debug, Clone)]
-pub struct Conformer {
-    pub args: ConformerArgs,
+pub(crate) struct Conformer {
     pos_enc: Option<RelPositionalEncoding>,
     pre_encode: PreEncode,
     layers: Vec<ConformerBlock>,
 }
 
 impl Conformer {
-    pub fn load(args: ConformerArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: ConformerArgs, vb: VarBuilder) -> Result<Self> {
         let device = vb.device().clone();
         let pos_enc = match args.self_attention_model.as_str() {
             "rel_pos" | "rel_pos_local_attn" => Some(RelPositionalEncoding::new(
@@ -615,14 +604,13 @@ impl Conformer {
         }
 
         Ok(Self {
-            args,
             pos_enc,
             pre_encode,
             layers,
         })
     }
 
-    pub fn set_attention_model(&mut self, name: &str, context_size: Option<(usize, usize)>) {
+    pub(crate) fn set_attention_model(&mut self, name: &str, context_size: Option<(usize, usize)>) {
         if name == "rel_pos_local_attn" {
             for layer in &mut self.layers {
                 layer.set_attention_model(name, context_size);
@@ -634,15 +622,19 @@ impl Conformer {
         }
     }
 
-    pub fn num_layers(&self) -> usize {
+    pub(crate) fn num_layers(&self) -> usize {
         self.layers.len()
     }
 
-    pub fn forward(&mut self, x: &Tensor, lengths: Option<&Tensor>) -> Result<(Tensor, Tensor)> {
+    pub(crate) fn forward(
+        &mut self,
+        x: &Tensor,
+        lengths: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
         self.forward_inner::<ConformerCache>(x, lengths, None)
     }
 
-    pub fn forward_with_cache<C: CacheLike>(
+    pub(crate) fn forward_with_cache<C: CacheLike>(
         &mut self,
         x: &Tensor,
         lengths: Option<&Tensor>,

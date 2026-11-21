@@ -2,35 +2,35 @@ use candle::{D, DType, Result, Tensor};
 use candle_nn::{Embedding, Linear, Module, VarBuilder};
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct PredictNetworkArgs {
-    pub pred_hidden: usize,
-    pub pred_rnn_layers: usize,
+pub(crate) struct PredictNetworkArgs {
+    pub(crate) pred_hidden: usize,
+    pub(crate) pred_rnn_layers: usize,
     #[serde(default)]
-    pub rnn_hidden_size: Option<i64>,
+    pub(crate) rnn_hidden_size: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct JointNetworkArgs {
-    pub joint_hidden: usize,
-    pub activation: String,
-    pub encoder_hidden: usize,
-    pub pred_hidden: usize,
+pub(crate) struct JointNetworkArgs {
+    pub(crate) joint_hidden: usize,
+    pub(crate) activation: String,
+    pub(crate) encoder_hidden: usize,
+    pub(crate) pred_hidden: usize,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct PredictArgs {
-    pub blank_as_pad: bool,
-    pub vocab_size: usize,
-    pub prednet: PredictNetworkArgs,
+pub(crate) struct PredictArgs {
+    pub(crate) blank_as_pad: bool,
+    pub(crate) vocab_size: usize,
+    pub(crate) prednet: PredictNetworkArgs,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct JointArgs {
-    pub num_classes: usize,
-    pub vocabulary: Vec<String>,
-    pub jointnet: JointNetworkArgs,
+pub(crate) struct JointArgs {
+    pub(crate) num_classes: usize,
+    pub(crate) vocabulary: Vec<String>,
+    pub(crate) jointnet: JointNetworkArgs,
     #[serde(default)]
-    pub num_extra_outputs: usize,
+    pub(crate) num_extra_outputs: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -191,14 +191,14 @@ impl LstmLayer {
 }
 
 #[derive(Debug, Clone)]
-pub struct Lstm {
+pub(crate) struct Lstm {
     layers: Vec<LstmLayer>,
     hidden_size: usize,
     num_layers: usize,
 }
 
 impl Lstm {
-    pub fn load(
+    pub(crate) fn load(
         input_size: usize,
         hidden_size: usize,
         num_layers: usize,
@@ -222,7 +222,7 @@ impl Lstm {
         })
     }
 
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         x: &Tensor,
         h_c: Option<(Tensor, Tensor)>,
@@ -272,14 +272,14 @@ impl Lstm {
 }
 
 #[derive(Debug, Clone)]
-pub struct PredictNetwork {
+pub(crate) struct PredictNetwork {
     pred_hidden: usize,
     embed: Embedding,
     dec_rnn: Lstm,
 }
 
 impl PredictNetwork {
-    pub fn load(args: &PredictArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: &PredictArgs, vb: VarBuilder) -> Result<Self> {
         let vocab = if args.blank_as_pad {
             args.vocab_size + 1
         } else {
@@ -306,7 +306,7 @@ impl PredictNetwork {
         })
     }
 
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         y: Option<&Tensor>,
         h_c: Option<(Tensor, Tensor)>,
@@ -333,8 +333,7 @@ impl PredictNetwork {
 }
 
 #[derive(Debug, Clone)]
-pub struct JointNetwork {
-    pub num_classes: usize,
+pub(crate) struct JointNetwork {
     pred: Linear,
     enc: Linear,
     activation: String,
@@ -342,7 +341,7 @@ pub struct JointNetwork {
 }
 
 impl JointNetwork {
-    pub fn load(args: &JointArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: &JointArgs, vb: VarBuilder) -> Result<Self> {
         let num_classes = args.num_classes + 1 + args.num_extra_outputs;
         let pred = candle_nn::linear(
             args.jointnet.pred_hidden,
@@ -360,7 +359,6 @@ impl JointNetwork {
             vb.pp("joint_net").pp(2),
         )?;
         Ok(Self {
-            num_classes,
             pred,
             enc,
             activation: args.jointnet.activation.clone(),
@@ -368,7 +366,7 @@ impl JointNetwork {
         })
     }
 
-    pub fn forward(&self, enc: &Tensor, pred: &Tensor) -> Result<Tensor> {
+    pub(crate) fn forward(&self, enc: &Tensor, pred: &Tensor) -> Result<Tensor> {
         let enc = self.enc.forward(enc)?;
         let pred = self.pred.forward(pred)?;
         let enc = enc.unsqueeze(2)?;

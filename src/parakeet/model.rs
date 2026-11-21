@@ -14,7 +14,7 @@ use crate::parakeet::ctc::{AuxCTCArgs, ConvASRDecoder, ConvASRDecoderArgs};
 use crate::parakeet::rnnt::{JointArgs, JointNetwork, PredictArgs, PredictNetwork};
 use crate::parakeet::tokenizer;
 
-pub type HiddenStates = Vec<Option<(Tensor, Tensor)>>;
+pub(crate) type HiddenStates = Vec<Option<(Tensor, Tensor)>>;
 
 fn confidence_from_logits(logits: &Tensor, vocab_size: usize) -> Result<f64> {
     let probs = softmax(logits, D::Minus1)?;
@@ -89,62 +89,55 @@ impl Default for DecodingConfig {
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct GreedyConfig {
+pub(crate) struct GreedyConfig {
     #[serde(default)]
     max_symbols: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct TdtDecodingArgs {
-    pub model_type: String,
-    pub durations: Vec<usize>,
+pub(crate) struct TdtDecodingArgs {
+    pub(crate) model_type: String,
+    pub(crate) durations: Vec<usize>,
     #[serde(default)]
-    pub greedy: Option<GreedyConfig>,
+    pub(crate) greedy: Option<GreedyConfig>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct RnntDecodingArgs {
+pub(crate) struct RnntDecodingArgs {
     #[serde(default)]
-    pub greedy: Option<GreedyConfig>,
+    pub(crate) greedy: Option<GreedyConfig>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct CtcDecodingArgs {
-    #[serde(default)]
-    pub greedy: Option<GreedyConfig>,
+pub(crate) struct ParakeetTdtArgs {
+    pub(crate) preprocessor: PreprocessArgs,
+    pub(crate) encoder: ConformerArgs,
+    pub(crate) decoder: PredictArgs,
+    pub(crate) joint: JointArgs,
+    pub(crate) decoding: TdtDecodingArgs,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct ParakeetTdtArgs {
-    pub preprocessor: PreprocessArgs,
-    pub encoder: ConformerArgs,
-    pub decoder: PredictArgs,
-    pub joint: JointArgs,
-    pub decoding: TdtDecodingArgs,
+pub(crate) struct ParakeetRnntArgs {
+    pub(crate) preprocessor: PreprocessArgs,
+    pub(crate) encoder: ConformerArgs,
+    pub(crate) decoder: PredictArgs,
+    pub(crate) joint: JointArgs,
+    pub(crate) decoding: RnntDecodingArgs,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct ParakeetRnntArgs {
-    pub preprocessor: PreprocessArgs,
-    pub encoder: ConformerArgs,
-    pub decoder: PredictArgs,
-    pub joint: JointArgs,
-    pub decoding: RnntDecodingArgs,
+pub(crate) struct ParakeetCtcArgs {
+    pub(crate) preprocessor: PreprocessArgs,
+    pub(crate) encoder: ConformerArgs,
+    pub(crate) decoder: ConvASRDecoderArgs,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
-pub struct ParakeetCtcArgs {
-    pub preprocessor: PreprocessArgs,
-    pub encoder: ConformerArgs,
-    pub decoder: ConvASRDecoderArgs,
-    pub decoding: CtcDecodingArgs,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct ParakeetTdtCtcArgs {
+pub(crate) struct ParakeetTdtCtcArgs {
     #[serde(flatten)]
-    pub base: ParakeetTdtArgs,
-    pub aux_ctc: AuxCTCArgs,
+    pub(crate) base: ParakeetTdtArgs,
+    pub(crate) aux_ctc: AuxCTCArgs,
 }
 
 #[derive(Debug, Clone)]
@@ -169,21 +162,25 @@ impl ParakeetModel {
         }
     }
 
-    pub fn encoder_config(&self) -> &ConformerArgs {
-        match self {
-            Self::Tdt(m) => &m.encoder_config,
-            Self::Rnnt(m) => &m.encoder_config,
-            Self::Ctc(m) => &m.encoder_config,
-            Self::TdtCtc(m) => &m.base.encoder_config,
-        }
-    }
-
     pub fn device_ref(&self) -> &Device {
         match self {
             Self::Tdt(m) => &m.device,
             Self::Rnnt(m) => &m.device,
             Self::Ctc(m) => &m.device,
             Self::TdtCtc(m) => &m.base.device,
+        }
+    }
+
+    /// Runs the Conformer encoder on a log-mel batch from [`get_logmel`].
+    ///
+    /// Returns the encoder features, shaped `(batch, frames, d_model)`, and
+    /// the valid frame count of each batch item as `i64`.
+    pub fn encode(&mut self, mel: &Tensor) -> Result<(Tensor, Tensor)> {
+        match self {
+            Self::Tdt(m) => m.encoder.forward(mel, None),
+            Self::Rnnt(m) => m.encoder.forward(mel, None),
+            Self::Ctc(m) => m.encoder.forward(mel, None),
+            Self::TdtCtc(m) => m.base.encoder.forward(mel, None),
         }
     }
 
@@ -194,10 +191,6 @@ impl ParakeetModel {
             Self::Ctc(m) => &m.vocabulary,
             Self::TdtCtc(m) => &m.base.vocabulary,
         }
-    }
-
-    pub fn time_ratio(&self) -> f64 {
-        time_ratio(self.preprocessor_config(), self.encoder_config())
     }
 
     pub fn generate(
@@ -320,19 +313,19 @@ fn time_ratio(pre: &PreprocessArgs, enc: &ConformerArgs) -> f64 {
 
 #[derive(Debug, Clone)]
 pub struct ParakeetTdt {
-    pub preprocessor_config: PreprocessArgs,
-    pub encoder_config: ConformerArgs,
-    pub encoder: Conformer,
-    pub decoder: PredictNetwork,
-    pub joint: JointNetwork,
-    pub vocabulary: Vec<String>,
-    pub durations: Vec<usize>,
-    pub max_symbols: Option<usize>,
-    pub device: Device,
+    pub(crate) preprocessor_config: PreprocessArgs,
+    pub(crate) encoder_config: ConformerArgs,
+    pub(crate) encoder: Conformer,
+    pub(crate) decoder: PredictNetwork,
+    pub(crate) joint: JointNetwork,
+    pub(crate) vocabulary: Vec<String>,
+    pub(crate) durations: Vec<usize>,
+    pub(crate) max_symbols: Option<usize>,
+    pub(crate) device: Device,
 }
 
 impl ParakeetTdt {
-    pub fn load(args: ParakeetTdtArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: ParakeetTdtArgs, vb: VarBuilder) -> Result<Self> {
         if args.decoding.model_type != "tdt" {
             return Err(candle::Error::Msg("model type must be tdt".to_string()));
         }
@@ -360,11 +353,11 @@ impl ParakeetTdt {
         })
     }
 
-    pub fn time_ratio(&self) -> f64 {
+    pub(crate) fn time_ratio(&self) -> f64 {
         time_ratio(&self.preprocessor_config, &self.encoder_config)
     }
 
-    pub fn decode(
+    pub(crate) fn decode(
         &self,
         features: &Tensor,
         lengths: Option<&Tensor>,
@@ -714,7 +707,7 @@ impl ParakeetTdt {
         Ok((results, results_hidden))
     }
 
-    pub fn generate(
+    pub(crate) fn generate(
         &mut self,
         mel: &Tensor,
         config: &DecodingConfig,
@@ -732,39 +725,7 @@ impl ParakeetTdt {
             .collect())
     }
 
-    pub fn transcribe(
-        &mut self,
-        path: &std::path::Path,
-        config: &DecodingConfig,
-        chunk_duration: Option<f64>,
-        overlap_duration: f64,
-        chunk_callback: Option<Box<dyn FnMut(usize, usize)>>,
-    ) -> Result<AlignedResult> {
-        let audio = load_audio(path, self.preprocessor_config.sample_rate)?;
-        if chunk_duration.is_none() {
-            let mel = get_logmel(&audio, &self.preprocessor_config, &self.device)?;
-            return Ok(self.generate(&mel, config)?[0].clone());
-        }
-        let device = self.device.clone();
-        let pre = self.preprocessor_config.clone();
-        let mut generate = |mel: &Tensor, cfg: &DecodingConfig| -> Result<AlignedResult> {
-            Ok(self.generate(mel, cfg)?[0].clone())
-        };
-        transcribe_with_audio(
-            TranscribeParams {
-                audio: &audio,
-                device: &device,
-                pre: &pre,
-                config,
-                chunk_duration,
-                overlap_duration,
-                chunk_callback,
-            },
-            &mut generate,
-        )
-    }
-
-    pub fn transcribe_stream(
+    pub(crate) fn transcribe_stream(
         &mut self,
         context_size: (usize, usize),
         depth: usize,
@@ -784,7 +745,10 @@ impl ParakeetTdt {
 /// Chunk length and per-chunk advance for a chunked pass, in samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWindow {
+    /// Samples in each chunk.
     pub chunk_samples: usize,
+    /// Samples between the starts of consecutive chunks: the chunk minus the
+    /// overlap.
     pub advance: usize,
 }
 
@@ -941,18 +905,18 @@ where
 
 #[derive(Debug, Clone)]
 pub struct ParakeetRnnt {
-    pub preprocessor_config: PreprocessArgs,
-    pub encoder_config: ConformerArgs,
-    pub encoder: Conformer,
-    pub decoder: PredictNetwork,
-    pub joint: JointNetwork,
-    pub vocabulary: Vec<String>,
-    pub max_symbols: Option<usize>,
-    pub device: Device,
+    pub(crate) preprocessor_config: PreprocessArgs,
+    pub(crate) encoder_config: ConformerArgs,
+    pub(crate) encoder: Conformer,
+    pub(crate) decoder: PredictNetwork,
+    pub(crate) joint: JointNetwork,
+    pub(crate) vocabulary: Vec<String>,
+    pub(crate) max_symbols: Option<usize>,
+    pub(crate) device: Device,
 }
 
 impl ParakeetRnnt {
-    pub fn load(args: ParakeetRnntArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: ParakeetRnntArgs, vb: VarBuilder) -> Result<Self> {
         let vocabulary = args.joint.vocabulary.clone();
         let max_symbols = args
             .decoding
@@ -975,11 +939,11 @@ impl ParakeetRnnt {
         })
     }
 
-    pub fn time_ratio(&self) -> f64 {
+    pub(crate) fn time_ratio(&self) -> f64 {
         time_ratio(&self.preprocessor_config, &self.encoder_config)
     }
 
-    pub fn decode(
+    pub(crate) fn decode(
         &self,
         features: &Tensor,
         lengths: Option<&Tensor>,
@@ -1063,7 +1027,7 @@ impl ParakeetRnnt {
         Ok((results, next_hidden))
     }
 
-    pub fn generate(
+    pub(crate) fn generate(
         &mut self,
         mel: &Tensor,
         config: &DecodingConfig,
@@ -1081,35 +1045,7 @@ impl ParakeetRnnt {
             .collect())
     }
 
-    pub fn transcribe(
-        &mut self,
-        path: &std::path::Path,
-        config: &DecodingConfig,
-        chunk_duration: Option<f64>,
-        overlap_duration: f64,
-        chunk_callback: Option<Box<dyn FnMut(usize, usize)>>,
-    ) -> Result<AlignedResult> {
-        let audio = load_audio(path, self.preprocessor_config.sample_rate)?;
-        let device = self.device.clone();
-        let pre = self.preprocessor_config.clone();
-        let mut generate = |mel: &Tensor, cfg: &DecodingConfig| -> Result<AlignedResult> {
-            Ok(self.generate(mel, cfg)?[0].clone())
-        };
-        transcribe_with_audio(
-            TranscribeParams {
-                audio: &audio,
-                device: &device,
-                pre: &pre,
-                config,
-                chunk_duration,
-                overlap_duration,
-                chunk_callback,
-            },
-            &mut generate,
-        )
-    }
-
-    pub fn transcribe_stream(
+    pub(crate) fn transcribe_stream(
         &mut self,
         context_size: (usize, usize),
         depth: usize,
@@ -1128,16 +1064,16 @@ impl ParakeetRnnt {
 
 #[derive(Debug, Clone)]
 pub struct ParakeetCtc {
-    pub preprocessor_config: PreprocessArgs,
-    pub encoder_config: ConformerArgs,
-    pub encoder: Conformer,
-    pub decoder: ConvASRDecoder,
-    pub vocabulary: Vec<String>,
-    pub device: Device,
+    pub(crate) preprocessor_config: PreprocessArgs,
+    pub(crate) encoder_config: ConformerArgs,
+    pub(crate) encoder: Conformer,
+    pub(crate) decoder: ConvASRDecoder,
+    pub(crate) vocabulary: Vec<String>,
+    pub(crate) device: Device,
 }
 
 impl ParakeetCtc {
-    pub fn load(args: ParakeetCtcArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: ParakeetCtcArgs, vb: VarBuilder) -> Result<Self> {
         let vocabulary = args.decoder.vocabulary.clone();
         let device = vb.device().clone();
         let encoder = Conformer::load(args.encoder.clone(), vb.pp("encoder"))?;
@@ -1152,11 +1088,15 @@ impl ParakeetCtc {
         })
     }
 
-    pub fn time_ratio(&self) -> f64 {
+    pub(crate) fn time_ratio(&self) -> f64 {
         time_ratio(&self.preprocessor_config, &self.encoder_config)
     }
 
-    pub fn decode(&self, features: &Tensor, lengths: &Tensor) -> Result<Vec<Vec<AlignedToken>>> {
+    pub(crate) fn decode(
+        &self,
+        features: &Tensor,
+        lengths: &Tensor,
+    ) -> Result<Vec<Vec<AlignedToken>>> {
         let (b, _, _) = features.dims3()?;
         let logits = self.decoder.forward(features)?;
         let probs = logits.exp()?;
@@ -1241,7 +1181,7 @@ impl ParakeetCtc {
         Ok(results)
     }
 
-    pub fn generate(
+    pub(crate) fn generate(
         &mut self,
         mel: &Tensor,
         config: &DecodingConfig,
@@ -1259,35 +1199,7 @@ impl ParakeetCtc {
             .collect())
     }
 
-    pub fn transcribe(
-        &mut self,
-        path: &std::path::Path,
-        config: &DecodingConfig,
-        chunk_duration: Option<f64>,
-        overlap_duration: f64,
-        chunk_callback: Option<Box<dyn FnMut(usize, usize)>>,
-    ) -> Result<AlignedResult> {
-        let audio = load_audio(path, self.preprocessor_config.sample_rate)?;
-        let device = self.device.clone();
-        let pre = self.preprocessor_config.clone();
-        let mut generate = |mel: &Tensor, cfg: &DecodingConfig| -> Result<AlignedResult> {
-            Ok(self.generate(mel, cfg)?[0].clone())
-        };
-        transcribe_with_audio(
-            TranscribeParams {
-                audio: &audio,
-                device: &device,
-                pre: &pre,
-                config,
-                chunk_duration,
-                overlap_duration,
-                chunk_callback,
-            },
-            &mut generate,
-        )
-    }
-
-    pub fn transcribe_stream(
+    pub(crate) fn transcribe_stream(
         &mut self,
         context_size: (usize, usize),
         depth: usize,
@@ -1306,12 +1218,18 @@ impl ParakeetCtc {
 
 #[derive(Debug, Clone)]
 pub struct ParakeetTdtCtc {
-    pub base: ParakeetTdt,
-    pub ctc_decoder: ConvASRDecoder,
+    pub(crate) base: ParakeetTdt,
+    // Decoding uses only the TDT head. The aux CTC head stays loaded so the
+    // weight-loading contract does not change in a visibility-only refactor.
+    #[expect(
+        dead_code,
+        reason = "aux CTC head is loaded but not yet used for decoding"
+    )]
+    pub(crate) ctc_decoder: ConvASRDecoder,
 }
 
 impl ParakeetTdtCtc {
-    pub fn load(args: ParakeetTdtCtcArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: ParakeetTdtCtcArgs, vb: VarBuilder) -> Result<Self> {
         let base = ParakeetTdt::load(args.base, vb.clone())?;
         let ctc_decoder =
             ConvASRDecoder::load(&args.aux_ctc.decoder, vb.pp("aux_ctc").pp("decoder"))?;
@@ -1320,7 +1238,7 @@ impl ParakeetTdtCtc {
 }
 
 #[derive(Debug)]
-pub enum ParakeetModelRef<'a> {
+pub(crate) enum ParakeetModelRef<'a> {
     Tdt(&'a mut ParakeetTdt),
     Rnnt(&'a mut ParakeetRnnt),
     Ctc(&'a mut ParakeetCtc),
@@ -1404,7 +1322,7 @@ pub struct StreamingParakeet<'a> {
 }
 
 impl<'a> StreamingParakeet<'a> {
-    pub fn new(
+    pub(crate) fn new(
         model: ParakeetModelRef<'a>,
         context_size: (usize, usize),
         depth: usize,
@@ -1802,9 +1720,6 @@ mod tests {
             causal_downsampling: false,
             use_bias: true,
             xscaling: false,
-            pos_bias_u: None,
-            pos_bias_v: None,
-            subsampling_conv_chunking_factor: 1,
             att_context_size: None,
         };
         let tr = time_ratio(&pre, &enc);
