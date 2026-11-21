@@ -12,6 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
+use parakeet_candle::parakeet::model::{ChunkWindow, chunk_window};
 use parakeet_candle::parakeet::{
     AlignedResult, AlignedSentence, AlignedToken, AudioReader, Beam, Decoding, DecodingConfig,
     Greedy, ParakeetModel, from_config_value, get_logmel, load_audio,
@@ -354,18 +355,18 @@ fn transcribe_streaming(
         merge_longest_common_subsequence, merge_longest_contiguous, sentences_to_result,
         tokens_to_sentences,
     };
-    use parakeet_candle::parakeet::model::chunk_advance_samples;
     use std::io::Write;
 
     let sample_rate = model.sample_rate();
+    let pre = model.preprocessor_config().clone();
+    let (chunk_duration, overlap_duration) = stream_window(args.stream_chunk_secs);
+    let ChunkWindow {
+        chunk_samples,
+        advance,
+    } = chunk_window(chunk_duration, overlap_duration, &pre)?;
+
     let mut audio_reader =
         AudioReader::open(&args.input, sample_rate).map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    let (chunk_duration, overlap_duration) = stream_window(args.stream_chunk_secs);
-    let chunk_samples = (chunk_duration * sample_rate as f64) as usize;
-    let advance = chunk_advance_samples(chunk_duration, overlap_duration, sample_rate)?;
-
-    let pre = model.preprocessor_config().clone();
     let device = model.device_ref().clone();
 
     let mut all_tokens: Vec<AlignedToken> = Vec::new();
@@ -532,6 +533,10 @@ fn main() -> Result<()> {
     if args.debug {
         debug_log!(t0, "model loaded successfully");
     }
+    // The sample-level checks need the model's sample rate and hop length.
+    if let Some(chunk) = args.chunk_duration {
+        chunk_window(chunk, args.overlap_duration, model.preprocessor_config())?;
+    }
 
     let decoding_config = DecodingConfig {
         debug_decode: args.debug,
@@ -614,15 +619,28 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parakeet_candle::parakeet::model::chunk_advance_samples;
 
     #[test]
     fn stream_window_always_advances() {
         // Chunks <= 15 s used to get overlap == chunk and loop forever.
+        let pre: PreprocessArgs = serde_json::from_value(serde_json::json!({
+            "sample_rate": 16000,
+            "normalize": "per_feature",
+            "window_size": 0.025,
+            "window_stride": 0.01,
+            "window": "hann",
+            "features": 128,
+            "n_fft": 512,
+            "dither": 0.0
+        }))
+        .unwrap();
         for secs in [0.1, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 60.0, 600.0] {
             let (chunk, overlap) = stream_window(secs);
-            let advance = chunk_advance_samples(chunk, overlap, 16_000).unwrap();
-            assert!(advance > 0, "stream_chunk_secs={secs} gave zero advance");
+            let window = chunk_window(chunk, overlap, &pre).unwrap();
+            assert!(
+                window.advance > 0,
+                "stream_chunk_secs={secs} gave zero advance"
+            );
         }
     }
 
