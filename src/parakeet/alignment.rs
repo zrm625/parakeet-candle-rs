@@ -11,7 +11,7 @@ pub struct AlignedToken {
 }
 
 impl AlignedToken {
-    pub fn new(id: usize, text: String, start: f64, duration: f64, confidence: f64) -> Self {
+    pub(crate) fn new(id: usize, text: String, start: f64, duration: f64, confidence: f64) -> Self {
         let end = start + duration;
         Self {
             id,
@@ -35,7 +35,7 @@ pub struct AlignedSentence {
 }
 
 impl AlignedSentence {
-    pub fn new(text: String, mut tokens: Vec<AlignedToken>) -> Self {
+    pub(crate) fn new(text: String, mut tokens: Vec<AlignedToken>) -> Self {
         tokens.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(Ordering::Equal));
         let start = tokens.first().map(|t| t.start).unwrap_or(0.0);
         let end = tokens.last().map(|t| t.end).unwrap_or(0.0);
@@ -67,7 +67,7 @@ pub struct AlignedResult {
 }
 
 impl AlignedResult {
-    pub fn new(text: String, sentences: Vec<AlignedSentence>) -> Self {
+    pub(crate) fn new(text: String, sentences: Vec<AlignedSentence>) -> Self {
         Self {
             text: text.trim().to_string(),
             sentences,

@@ -12,14 +12,15 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
-use parakeet_candle::parakeet::model::{ChunkWindow, chunk_window};
 use parakeet_candle::parakeet::{
-    AlignedResult, AlignedSentence, AlignedToken, AudioReader, Beam, Decoding, DecodingConfig,
-    Greedy, ParakeetModel, from_config_value, get_logmel, load_audio,
+    AlignedResult, AlignedSentence, AlignedToken, AudioReader, Beam, ChunkWindow, Decoding,
+    DecodingConfig, Greedy, ParakeetModel, chunk_window, from_config_value, get_logmel,
+    merge_longest_common_subsequence, merge_longest_contiguous, sentences_to_result,
+    tokens_to_sentences,
 };
 
 use candle::utils::{cuda_is_available, metal_is_available};
-use candle::{DType, Device, IndexOp};
+use candle::{DType, Device};
 use candle_nn::VarBuilder;
 
 #[derive(Clone, Debug, Default, clap::ValueEnum)]
@@ -186,91 +187,6 @@ fn hub_load_safetensors(
         .collect()
 }
 
-use parakeet_candle::parakeet::PreprocessArgs;
-
-fn debug_encoder(
-    input: &Path,
-    pre: &PreprocessArgs,
-    device: &Device,
-    encoder: &mut parakeet_candle::parakeet::conformer::Conformer,
-) -> Result<(candle::Tensor, candle::Tensor)> {
-    let audio = load_audio(input, pre.sample_rate)?;
-    let audio_secs = audio.len() as f64 / pre.sample_rate as f64;
-    eprintln!(
-        "debug: audio_len={} samples secs={audio_secs:.2} sr={}",
-        audio.len(),
-        pre.sample_rate
-    );
-    let mel = get_logmel(&audio, pre, device)?;
-    let (mb, mt, mf) = mel.dims3()?;
-    eprintln!("debug: mel dims=({mb},{mt},{mf})");
-    let (features, lengths) = encoder.forward(&mel, None)?;
-    let (fb, ft, ff) = features.dims3()?;
-    let lengths_vec = lengths.to_vec1::<i64>()?;
-    eprintln!("debug: features dims=({fb},{ft},{ff}) lengths={lengths_vec:?}");
-    Ok((features, lengths))
-}
-
-fn print_debug(model: &mut ParakeetModel, input: &Path) -> Result<()> {
-    match model {
-        ParakeetModel::Tdt(m) => {
-            let (features, _) =
-                debug_encoder(input, &m.preprocessor_config, &m.device, &mut m.encoder)?;
-
-            let vocab = &m.vocabulary;
-            let blank_id = vocab.len();
-            let (decoder_out, _) = m.decoder.forward(None, None)?;
-            let enc_step = features.narrow(1, 0, 1)?;
-            let joint_out = m.joint.forward(&enc_step, &decoder_out)?;
-            let vocab_size = vocab.len() + 1;
-            let token_logits = joint_out.i((0, 0, 0, 0..vocab_size))?;
-            let duration_logits = joint_out.i((0, 0, 0, vocab_size..))?;
-
-            let token_vals = token_logits.to_vec1::<f32>()?;
-            let mut idxs: Vec<usize> = (0..token_vals.len()).collect();
-            idxs.sort_by(|&a, &b| {
-                token_vals[b]
-                    .partial_cmp(&token_vals[a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            eprintln!("debug: top token logits (step0)");
-            for (i, id) in idxs.iter().take(10).enumerate() {
-                let text = if *id == blank_id {
-                    "<blank>".to_string()
-                } else {
-                    vocab
-                        .get(*id)
-                        .cloned()
-                        .unwrap_or_else(|| "<oob>".to_string())
-                };
-                eprintln!(
-                    "debug: tok[{i}] id={} text={text:?} logit={:.4}",
-                    id, token_vals[*id]
-                );
-            }
-
-            let duration_vals = duration_logits.to_vec1::<f32>()?;
-            eprintln!("debug: duration logits {duration_vals:?}");
-        }
-        ParakeetModel::Rnnt(m) => {
-            debug_encoder(input, &m.preprocessor_config, &m.device, &mut m.encoder)?;
-        }
-        ParakeetModel::Ctc(m) => {
-            debug_encoder(input, &m.preprocessor_config, &m.device, &mut m.encoder)?;
-        }
-        ParakeetModel::TdtCtc(m) => {
-            debug_encoder(
-                input,
-                &m.base.preprocessor_config,
-                &m.base.device,
-                &mut m.base.encoder,
-            )?;
-        }
-    }
-    Ok(())
-}
-
 fn print_timestamps(result: &AlignedResult) {
     for sentence in &result.sentences {
         println!(
@@ -351,10 +267,6 @@ fn transcribe_streaming(
     decoding_config: &DecodingConfig,
     t0: Instant,
 ) -> Result<AlignedResult> {
-    use parakeet_candle::parakeet::alignment::{
-        merge_longest_common_subsequence, merge_longest_contiguous, sentences_to_result,
-        tokens_to_sentences,
-    };
     use std::io::Write;
 
     let sample_rate = model.sample_rate();
@@ -551,10 +463,6 @@ fn main() -> Result<()> {
         ..DecodingConfig::default()
     };
 
-    if args.debug {
-        print_debug(&mut model, &args.input)?;
-    }
-
     if !args.stream
         && let Ok(meta) = std::fs::metadata(&args.input)
     {
@@ -619,6 +527,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parakeet_candle::parakeet::PreprocessArgs;
 
     #[test]
     fn stream_window_always_advances() {

@@ -51,7 +51,7 @@ impl PreprocessArgs {
     }
 
     /// Call after deserialization to catch invalid configs early.
-    pub fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.sample_rate == 0 {
             return Err(candle::Error::Msg("sample_rate must be > 0".to_string()));
         }

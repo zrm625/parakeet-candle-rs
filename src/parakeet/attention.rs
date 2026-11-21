@@ -4,7 +4,7 @@ use candle_nn::{Linear, Module, VarBuilder, ops::softmax_last_dim};
 use crate::parakeet::cache::CacheLike;
 
 #[derive(Debug, Clone)]
-pub struct MultiHeadAttention {
+pub(crate) struct MultiHeadAttention {
     q_proj: Linear,
     k_proj: Linear,
     v_proj: Linear,
@@ -14,7 +14,7 @@ pub struct MultiHeadAttention {
 }
 
 impl MultiHeadAttention {
-    pub fn load(n_head: usize, n_feat: usize, bias: bool, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(n_head: usize, n_feat: usize, bias: bool, vb: VarBuilder) -> Result<Self> {
         let q_proj = if bias {
             candle_nn::linear(n_feat, n_feat, vb.pp("linear_q"))?
         } else {
@@ -45,7 +45,7 @@ impl MultiHeadAttention {
         })
     }
 
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         q: &Tensor,
         k: &Tensor,
@@ -93,7 +93,7 @@ impl MultiHeadAttention {
 }
 
 #[derive(Debug, Clone)]
-pub struct RelPositionMultiHeadAttention {
+pub(crate) struct RelPositionMultiHeadAttention {
     inner: MultiHeadAttention,
     linear_pos: Linear,
     pos_bias_u: Tensor,
@@ -101,7 +101,7 @@ pub struct RelPositionMultiHeadAttention {
 }
 
 impl RelPositionMultiHeadAttention {
-    pub fn load(n_head: usize, n_feat: usize, bias: bool, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(n_head: usize, n_feat: usize, bias: bool, vb: VarBuilder) -> Result<Self> {
         let inner = MultiHeadAttention::load(n_head, n_feat, bias, vb.clone())?;
         let linear_pos = candle_nn::linear_no_bias(n_feat, n_feat, vb.pp("linear_pos"))?;
         let pos_bias_u = vb.get((n_head, n_feat / n_head), "pos_bias_u")?;
@@ -122,7 +122,7 @@ impl RelPositionMultiHeadAttention {
         x.reshape((b, h, tq, pos_len))
     }
 
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         q: &Tensor,
         k: &Tensor,
@@ -208,7 +208,7 @@ impl RelPositionMultiHeadAttention {
 }
 
 #[derive(Debug, Clone)]
-pub struct RelPositionalEncoding {
+pub(crate) struct RelPositionalEncoding {
     d_model: usize,
     max_len: usize,
     scale: f64,
@@ -216,7 +216,12 @@ pub struct RelPositionalEncoding {
 }
 
 impl RelPositionalEncoding {
-    pub fn new(d_model: usize, max_len: usize, scale_input: bool, device: &Device) -> Result<Self> {
+    pub(crate) fn new(
+        d_model: usize,
+        max_len: usize,
+        scale_input: bool,
+        device: &Device,
+    ) -> Result<Self> {
         let scale = if scale_input {
             (d_model as f64).sqrt()
         } else {
@@ -251,7 +256,7 @@ impl RelPositionalEncoding {
         Tensor::from_vec(data, (1, len, d_model), device)?.to_dtype(DType::F32)
     }
 
-    pub fn forward(&mut self, x: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
+    pub(crate) fn forward(&mut self, x: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
         let (_, seq_len, _) = x.dims3()?;
         let input_len = seq_len + offset;
         if input_len > self.max_len {

@@ -1,6 +1,6 @@
 use candle::{Result, Tensor};
 
-pub trait CacheLike {
+pub(crate) trait CacheLike {
     /// Number of key/value frames held from earlier chunks. A chunk's keys
     /// are these frames followed by the chunk itself.
     fn cached_len(&self) -> usize;
@@ -37,22 +37,14 @@ fn cached_len(keys: Option<&Tensor>) -> usize {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct ConformerCache {
-    pub keys: Option<Tensor>,
-    pub values: Option<Tensor>,
-    pub conv: Option<Tensor>,
+pub(crate) struct ConformerCache {
+    pub(crate) keys: Option<Tensor>,
+    pub(crate) values: Option<Tensor>,
+    pub(crate) conv: Option<Tensor>,
 }
 
 impl ConformerCache {
-    pub fn new() -> Self {
-        Self {
-            keys: None,
-            values: None,
-            conv: None,
-        }
-    }
-
-    pub fn update_and_fetch_kv(
+    pub(crate) fn update_and_fetch_kv(
         &mut self,
         keys: Tensor,
         values: Tensor,
@@ -72,7 +64,7 @@ impl ConformerCache {
         ))
     }
 
-    pub fn update_and_fetch_conv(&mut self, x: &Tensor, padding: usize) -> Result<Tensor> {
+    pub(crate) fn update_and_fetch_conv(&mut self, x: &Tensor, padding: usize) -> Result<Tensor> {
         if padding == 0 {
             return Ok(x.clone());
         }
@@ -98,16 +90,16 @@ impl CacheLike for ConformerCache {
 }
 
 #[derive(Debug, Clone)]
-pub struct RotatingConformerCache {
-    pub keys: Option<Tensor>,
-    pub values: Option<Tensor>,
-    pub conv: Option<Tensor>,
+pub(crate) struct RotatingConformerCache {
+    pub(crate) keys: Option<Tensor>,
+    pub(crate) values: Option<Tensor>,
+    pub(crate) conv: Option<Tensor>,
     capacity: usize,
     cache_drop_size: usize,
 }
 
 impl RotatingConformerCache {
-    pub fn new(capacity: usize, cache_drop_size: usize) -> Self {
+    pub(crate) fn new(capacity: usize, cache_drop_size: usize) -> Self {
         Self {
             keys: None,
             values: None,
@@ -117,7 +109,7 @@ impl RotatingConformerCache {
         }
     }
 
-    pub fn update_and_fetch_kv(
+    pub(crate) fn update_and_fetch_kv(
         &mut self,
         keys: Tensor,
         values: Tensor,
@@ -181,7 +173,7 @@ impl RotatingConformerCache {
         Ok((k_out, v_out))
     }
 
-    pub fn update_and_fetch_conv(&mut self, x: &Tensor, padding: usize) -> Result<Tensor> {
+    pub(crate) fn update_and_fetch_conv(&mut self, x: &Tensor, padding: usize) -> Result<Tensor> {
         if padding == 0 {
             return Ok(x.clone());
         }

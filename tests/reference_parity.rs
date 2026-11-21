@@ -20,8 +20,8 @@ use candle::{DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use hf_hub::{HFClientSync, split_id};
 use parakeet_candle::parakeet::{
-    AlignedResult, AlignedToken, Beam, Decoding, DecodingConfig, ParakeetModel, ParakeetTdt,
-    PreprocessArgs, from_config_value, get_logmel, load_audio,
+    AlignedResult, AlignedToken, Beam, Decoding, DecodingConfig, ParakeetModel, PreprocessArgs,
+    from_config_value, get_logmel, load_audio,
 };
 use serde::Deserialize;
 
@@ -270,13 +270,6 @@ fn load_model(reference: &Reference) -> ParakeetModel {
     from_config_value(config, vb).unwrap()
 }
 
-fn tdt(model: &mut ParakeetModel) -> &mut ParakeetTdt {
-    match model {
-        ParakeetModel::Tdt(m) => m,
-        other => panic!("fixtures are for a TDT model, got {other:?}"),
-    }
-}
-
 /// Compares token ids and text exactly, and timing and confidence within the
 /// tolerances above.
 fn assert_transcript(label: &str, actual: &AlignedResult, expected: &TranscriptRef) {
@@ -331,10 +324,13 @@ fn encoder_matches_reference() {
     let reference = reference();
     let tensors = tensors();
     let mut model = load_model(&reference);
-    let m = tdt(&mut model);
+    assert!(
+        matches!(model, ParakeetModel::Tdt(_)),
+        "fixtures are for a TDT model, got {model:?}"
+    );
 
     let mel = tensor(&tensors, "mel_f16");
-    let (features, lengths) = m.encoder.forward(&mel, None).unwrap();
+    let (features, lengths) = model.encode(&mel).unwrap();
     assert_eq!(features.dims(), reference.encoder.shape.as_slice());
     assert_eq!(
         lengths.to_vec1::<i64>().unwrap(),
