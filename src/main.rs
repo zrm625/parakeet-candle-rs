@@ -12,7 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
-use parakeet_candle::parakeet::{
+use parakeet_candle_rs::parakeet::{
     AlignedResult, AlignedSentence, AlignedToken, Beam, ChunkProgress, Chunking, Decoding,
     DecodingConfig, Greedy, ParakeetModel, from_config_value, get_logmel, load_audio,
 };

@@ -1,6 +1,18 @@
-# parakeet-candle
+# parakeet-candle-rs
 
 Transcribe audio locally with NVIDIA Parakeet models in Rust using [Candle](https://github.com/huggingface/candle). Supports TDT, RNNT, CTC, and hybrid TDT-CTC models and reads WAV, MP3, FLAC, Ogg Vorbis, and mono or stereo AAC-LC (ADTS `.aac`, `.m4a`, or `.mp4`) audio.
+
+## Origins
+
+parakeet-candle-rs is a spiritual successor to [parakeet-candle](https://github.com/n0madic/parakeet-candle) by [Nomadic (@n0madic)](https://github.com/n0madic). That project did the original Candle port of the Parakeet models, and this repository started from its code and keeps its commit history. Since then, this repository has changed the code in these ways:
+
+- One shared encoder and a `Decoder` trait cover all model architectures.
+- The public API is a smaller, deliberate set of exports.
+- Golden-output parity tests compare results against parakeet-mlx.
+- Streaming has fixes for a crash, timestamp errors, and chunk loops that never advanced.
+- The log-mel STFT uses realfft, and resampling uses Rubato's FFT resampler.
+
+Thanks to Nomadic for the foundation.
 
 ## Run
 

@@ -1,6 +1,6 @@
 # Reference fixtures
 
-`tests/reference_parity.rs` compares parakeet-candle with
+`tests/reference_parity.rs` compares parakeet-candle-rs with
 [parakeet-mlx](https://github.com/senstella/parakeet-mlx), the implementation
 this crate follows module by module. The fixtures in `reference/` come from
 `generate_reference.py`.
@@ -39,7 +39,7 @@ MP3 differently; the generator then stops instead of writing new goldens.
   revision `ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15`.
 - **Precision:** float32 weights and audio. parakeet-mlx defaults to bfloat16.
 - **STFT magnitude:** stock parakeet-mlx computes `|re| + |im|`. NeMo, which
-  trained the model, and parakeet-candle both use `sqrt(re² + im²)`. The
+  trained the model, and parakeet-candle-rs both use `sqrt(re² + im²)`. The
   generator patches parakeet-mlx to use the true magnitude. It still records
   the stock mel difference and transcript under `parakeet_mlx_l1_magnitude`.
 - **Local attention on CPU:** streaming uses parakeet-mlx's local attention,

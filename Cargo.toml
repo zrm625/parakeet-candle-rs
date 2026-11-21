@@ -1,5 +1,7 @@
 [package]
-name = "parakeet-candle"
+name = "parakeet-candle-rs"
+description = "Local speech recognition with NVIDIA Parakeet models in Rust, built on Candle"
+repository = "https://github.com/zrm625/parakeet-candle-rs"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"

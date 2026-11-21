@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use candle::{DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use hf_hub::{HFClientSync, split_id};
-use parakeet_candle::parakeet::{
+use parakeet_candle_rs::parakeet::{
     AlignedResult, AlignedToken, Architecture, Beam, Decoding, DecodingConfig, ParakeetModel,
     PreprocessArgs, StreamingAttention, StreamingConfig, from_config_value, get_logmel, load_audio,
 };

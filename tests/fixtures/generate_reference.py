@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate golden reference outputs for the parakeet-candle parity tests.
+"""Generate golden reference outputs for the parakeet-candle-rs parity tests.
 
 The reference implementation is parakeet-mlx, which the Rust port follows
 module by module and which reads the same `mlx-community` safetensors. MLX

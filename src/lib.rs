@@ -25,7 +25,7 @@
 //! ```no_run
 //! use candle::{DType, Device};
 //! use candle_nn::VarBuilder;
-//! use parakeet_candle::parakeet::{Chunking, DecodingConfig, from_config_value};
+//! use parakeet_candle_rs::parakeet::{Chunking, DecodingConfig, from_config_value};
 //!
 //! # fn main() -> anyhow::Result<()> {
 //! let device = Device::Cpu;
