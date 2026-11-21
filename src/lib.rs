@@ -18,6 +18,9 @@
 //!
 //! # Example
 //!
+//! This example uses `candle-core` under the name `candle`, as this crate's
+//! `Cargo.toml` does: `candle = { package = "candle-core", version = "0.11" }`.
+//!
 //! ```no_run
 //! use candle::{DType, Device};
 //! use candle_nn::VarBuilder;

@@ -95,6 +95,12 @@ pub struct SentenceConfig {
     pub max_duration: Option<f64>,
 }
 
+/// Groups tokens into sentences.
+///
+/// A sentence ends after a token containing `!` or `?` (ASCII or full-width)
+/// or `。`, or a `.` followed by a new word or the end of input. It also ends
+/// when a limit in `config` is reached: word count, a silence gap before the
+/// next token, or sentence duration.
 #[must_use]
 pub fn tokens_to_sentences(
     tokens: &[AlignedToken],
@@ -171,12 +177,29 @@ pub fn tokens_to_sentences(
     sentences
 }
 
+/// Builds an [`AlignedResult`] whose text is the sentences' text joined in order.
 #[must_use]
 pub fn sentences_to_result(sentences: &[AlignedSentence]) -> AlignedResult {
     let text = sentences.iter().map(|s| s.text.clone()).collect::<String>();
     AlignedResult::new(text, sentences.to_vec())
 }
 
+/// Merges the tokens of two overlapping audio chunks, `a` followed by `b`.
+///
+/// Both slices must be in chronological order and use the same time origin,
+/// so shift chunk-relative timestamps by the chunk's offset first.
+/// `overlap_duration` is the chunk overlap in seconds. Tokens match when they
+/// have the same id and their start times differ by less than half of it.
+///
+/// Keeps `a` up to the longest contiguous run of matching tokens in the
+/// overlap, then continues with `b`. If the chunks do not overlap, or either
+/// overlap region has fewer than two tokens, splits at the midpoint between
+/// the end of `a` and the start of `b`.
+///
+/// # Errors
+///
+/// Returns an error if the longest run is shorter than half of `a`'s overlap
+/// tokens. Fall back to [`merge_longest_common_subsequence`] in that case.
 pub fn merge_longest_contiguous(
     a: &[AlignedToken],
     b: &[AlignedToken],
@@ -281,6 +304,13 @@ pub fn merge_longest_contiguous(
     Ok(result)
 }
 
+/// Merges the tokens of two overlapping audio chunks, `a` followed by `b`,
+/// using the longest common subsequence of matching tokens in the overlap.
+///
+/// Inputs follow the same rules as [`merge_longest_contiguous`]. This merge
+/// never fails, so use it as the fallback when the contiguous merge returns
+/// an error. With no matching tokens, it splits at the midpoint between the
+/// end of `a` and the start of `b`.
 #[must_use]
 pub fn merge_longest_common_subsequence(
     a: &[AlignedToken],

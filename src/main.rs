@@ -14,7 +14,7 @@ use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
 use parakeet_candle::parakeet::{
     AlignedResult, AlignedSentence, AlignedToken, AudioReader, Beam, ChunkWindow, Decoding,
-    DecodingConfig, Greedy, ParakeetModel, chunk_window, from_config_value, get_logmel,
+    DecodingConfig, Greedy, ParakeetModel, chunk_window, from_config_value, get_logmel, load_audio,
     merge_longest_common_subsequence, merge_longest_contiguous, sentences_to_result,
     tokens_to_sentences,
 };
@@ -185,6 +185,25 @@ fn hub_load_safetensors(
         .into_iter()
         .map(|file| hub_file(repo, &file).with_context(|| format!("loading weight shard {file}")))
         .collect()
+}
+
+fn print_debug_features(model: &mut ParakeetModel, input: &Path) -> Result<()> {
+    let pre = model.preprocessor_config().clone();
+    let audio = load_audio(input, pre.sample_rate)?;
+    let audio_secs = audio.len() as f64 / pre.sample_rate as f64;
+    eprintln!(
+        "debug: audio_len={} samples secs={audio_secs:.2} sr={}",
+        audio.len(),
+        pre.sample_rate
+    );
+    let mel = get_logmel(&audio, &pre, model.device_ref())?;
+    let (mb, mt, mf) = mel.dims3()?;
+    eprintln!("debug: mel dims=({mb},{mt},{mf})");
+    let (features, lengths) = model.encode(&mel)?;
+    let (fb, ft, ff) = features.dims3()?;
+    let lengths_vec = lengths.to_vec1::<i64>()?;
+    eprintln!("debug: features dims=({fb},{ft},{ff}) lengths={lengths_vec:?}");
+    Ok(())
 }
 
 fn print_timestamps(result: &AlignedResult) {
@@ -462,6 +481,10 @@ fn main() -> Result<()> {
         },
         ..DecodingConfig::default()
     };
+
+    if args.debug {
+        print_debug_features(&mut model, &args.input)?;
+    }
 
     if !args.stream
         && let Ok(meta) = std::fs::metadata(&args.input)
