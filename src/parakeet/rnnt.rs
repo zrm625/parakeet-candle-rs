@@ -1,5 +1,10 @@
-use candle::{D, DType, Result, Tensor};
+use candle::{D, DType, IndexOp, Result, Tensor};
 use candle_nn::{Embedding, Linear, Module, VarBuilder};
+
+use crate::parakeet::alignment::AlignedToken;
+use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, confidence_from_logits};
+use crate::parakeet::model::DecodingConfig;
+use crate::parakeet::tokenizer;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct PredictNetworkArgs {
@@ -378,5 +383,69 @@ impl JointNetwork {
             _ => x.tanh()?,
         };
         self.out.forward(&x)
+    }
+}
+
+/// Conventional RNN-T decoding: a blank advances one frame.
+#[derive(Debug, Clone)]
+pub(crate) struct RnntDecoder {
+    pub(crate) transducer: Transducer,
+    pub(crate) vocabulary: Vec<String>,
+    pub(crate) max_symbols: Option<usize>,
+    pub(crate) time_ratio: f64,
+}
+
+impl Decoder for RnntDecoder {
+    fn vocabulary(&self) -> &[String] {
+        &self.vocabulary
+    }
+
+    /// Always greedy; `config.decoding` is ignored.
+    fn decode(
+        &self,
+        feature: &Tensor,
+        state: &DecoderState,
+        _config: &DecodingConfig,
+    ) -> Result<(Vec<AlignedToken>, DecoderState)> {
+        let length = feature.dim(1)?;
+        let tr = self.time_ratio;
+        let vocab_size = self.vocabulary.len() + 1;
+        let mut hypothesis = Vec::new();
+        let mut step = 0usize;
+        let mut new_symbols = 0usize;
+        let mut state = state.clone();
+
+        while step < length {
+            let out = self.transducer.step(&state, &feature.narrow(1, step, 1)?)?;
+
+            let token_logits = out.joint_out.i((0, 0, 0, ..))?;
+            let pred_token = token_logits.argmax(D::Minus1)?.to_vec0::<u32>()? as usize;
+
+            let confidence = confidence_from_logits(&token_logits, vocab_size)?;
+
+            if pred_token != self.vocabulary.len() {
+                hypothesis.push(AlignedToken::new(
+                    pred_token,
+                    tokenizer::decode(&[pred_token], &self.vocabulary),
+                    step as f64 * tr,
+                    1.0 * tr,
+                    confidence,
+                ));
+                state = out.emit(pred_token);
+
+                new_symbols += 1;
+                if let Some(max_symbols) = self.max_symbols
+                    && new_symbols >= max_symbols
+                {
+                    step += 1;
+                    new_symbols = 0;
+                }
+            } else {
+                step += 1;
+                new_symbols = 0;
+            }
+        }
+
+        Ok((hypothesis, state))
     }
 }

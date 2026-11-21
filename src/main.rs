@@ -13,10 +13,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
 use parakeet_candle::parakeet::{
-    AlignedResult, AlignedSentence, AlignedToken, AudioReader, Beam, ChunkWindow, Decoding,
-    DecodingConfig, Greedy, ParakeetModel, chunk_window, from_config_value, get_logmel, load_audio,
-    merge_longest_common_subsequence, merge_longest_contiguous, sentences_to_result,
-    tokens_to_sentences,
+    AlignedResult, AlignedSentence, AlignedToken, Beam, ChunkProgress, Chunking, Decoding,
+    DecodingConfig, Greedy, ParakeetModel, from_config_value, get_logmel, load_audio,
 };
 
 use candle::utils::{cuda_is_available, metal_is_available};
@@ -196,7 +194,7 @@ fn print_debug_features(model: &mut ParakeetModel, input: &Path) -> Result<()> {
         audio.len(),
         pre.sample_rate
     );
-    let mel = get_logmel(&audio, &pre, model.device_ref())?;
+    let mel = get_logmel(&audio, &pre, model.device())?;
     let (mb, mt, mf) = mel.dims3()?;
     eprintln!("debug: mel dims=({mb},{mt},{mf})");
     let (features, lengths) = model.encode(&mel)?;
@@ -280,129 +278,22 @@ macro_rules! debug_log {
     }};
 }
 
-fn transcribe_streaming(
-    args: &Args,
-    model: &mut ParakeetModel,
-    decoding_config: &DecodingConfig,
-    t0: Instant,
-) -> Result<AlignedResult> {
-    use std::io::Write;
-
-    let sample_rate = model.sample_rate();
-    let pre = model.preprocessor_config().clone();
-    let (chunk_duration, overlap_duration) = stream_window(args.stream_chunk_secs);
-    let ChunkWindow {
-        chunk_samples,
-        advance,
-    } = chunk_window(chunk_duration, overlap_duration, &pre)?;
-
-    let mut audio_reader =
-        AudioReader::open(&args.input, sample_rate).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let device = model.device_ref().clone();
-
-    let mut all_tokens: Vec<AlignedToken> = Vec::new();
-    let mut audio_offset: usize = 0;
-    let mut printed_tokens: usize = 0;
-    let mut leftover: Vec<f32> = Vec::new();
-    let progressive = matches!(args.format, OutputFormat::Text) && !args.timestamps;
-
-    loop {
-        let mut chunk_audio = std::mem::take(&mut leftover);
-        let needed = chunk_samples.saturating_sub(chunk_audio.len());
-        if needed > 0 {
-            let new = audio_reader
-                .read_chunk(needed)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            if new.is_empty() && chunk_audio.is_empty() {
-                break;
-            }
-            chunk_audio.extend_from_slice(&new);
-        }
-
-        if chunk_audio.len() < pre.hop_length() {
-            break;
-        }
-
-        let mel = get_logmel(&chunk_audio, &pre, &device).map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        let mut chunk_result = model
-            .generate(&mel, decoding_config)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .swap_remove(0);
-
-        let chunk_offset_secs = audio_offset as f64 / sample_rate as f64;
-        for sentence in chunk_result.sentences.iter_mut() {
-            for token in sentence.tokens.iter_mut() {
-                token.start += chunk_offset_secs;
-                token.end = token.start + token.duration;
-            }
-        }
-
-        if all_tokens.is_empty() {
-            all_tokens = chunk_result.tokens();
-        } else {
-            let new_tokens = chunk_result.tokens();
-            match merge_longest_contiguous(&all_tokens, &new_tokens, overlap_duration) {
-                Ok(tokens) => all_tokens = tokens,
-                Err(_) => {
-                    all_tokens = merge_longest_common_subsequence(
-                        &all_tokens,
-                        &new_tokens,
-                        overlap_duration,
-                    );
-                }
-            }
-        }
-
-        // The next merge can revise tokens that start in the overlap.
-        if progressive && all_tokens.len() > printed_tokens {
-            let safe_boundary =
-                audio_offset as f64 / sample_rate as f64 + chunk_duration - overlap_duration;
-            let safe_count = all_tokens
-                .iter()
-                .position(|t| t.start >= safe_boundary)
-                .unwrap_or(all_tokens.len());
-
-            for token in &all_tokens[printed_tokens..safe_count] {
-                print!("{}", token.text);
-            }
-            if safe_count > printed_tokens {
-                let _ = std::io::stdout().flush();
-            }
-            printed_tokens = safe_count;
-        }
-
-        if args.debug {
-            debug_log!(
-                t0,
-                "streamed {:.1}s, tokens={}",
-                audio_reader.position_secs(),
-                all_tokens.len()
-            );
-        }
-
-        let is_last = chunk_audio.len() < chunk_samples;
-        if is_last {
-            break;
-        }
-
-        audio_offset += advance;
-        if advance < chunk_audio.len() {
-            leftover = chunk_audio[advance..].to_vec();
-        }
+/// Prints `--stream` text as tokens become stable, then a newline if any
+/// token was merged.
+fn print_progressive(
+    progress: &ChunkProgress<'_>,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    for token in progress.new_tokens {
+        write!(out, "{}", token.text)?;
     }
-
-    if progressive {
-        for token in &all_tokens[printed_tokens..] {
-            print!("{}", token.text);
-        }
-        if !all_tokens.is_empty() {
-            println!();
-        }
+    if !progress.new_tokens.is_empty() {
+        out.flush()?;
     }
-
-    let sentences = tokens_to_sentences(&all_tokens, &decoding_config.sentence);
-    Ok(sentences_to_result(&sentences))
+    if progress.done && progress.total_tokens > 0 {
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -464,10 +355,6 @@ fn main() -> Result<()> {
     if args.debug {
         debug_log!(t0, "model loaded successfully");
     }
-    // The sample-level checks need the model's sample rate and hop length.
-    if let Some(chunk) = args.chunk_duration {
-        chunk_window(chunk, args.overlap_duration, model.preprocessor_config())?;
-    }
 
     let decoding_config = DecodingConfig {
         debug_decode: args.debug,
@@ -505,15 +392,34 @@ fn main() -> Result<()> {
         if args.debug {
             debug_log!(t0, "streaming mode: chunk={:.1}s", args.stream_chunk_secs);
         }
-        transcribe_streaming(&args, &mut model, &decoding_config, t0)?
-    } else {
-        model.transcribe(
+        let (chunk, overlap) = stream_window(args.stream_chunk_secs);
+        let progressive = matches!(args.format, OutputFormat::Text) && !args.timestamps;
+        let mut stdout = std::io::stdout();
+        model.transcribe_file_streaming(
             &args.input,
             &decoding_config,
-            args.chunk_duration,
-            args.overlap_duration,
-            None,
+            Chunking::new(chunk, overlap)?,
+            |progress| {
+                if progressive {
+                    print_progressive(&progress, &mut stdout).map_err(candle::Error::wrap)?;
+                }
+                if args.debug && !progress.done {
+                    debug_log!(
+                        t0,
+                        "streamed {:.1}s, tokens={}",
+                        progress.processed_secs,
+                        progress.total_tokens
+                    );
+                }
+                Ok(())
+            },
         )?
+    } else {
+        let chunking = args
+            .chunk_duration
+            .map(|chunk| Chunking::new(chunk, args.overlap_duration))
+            .transpose()?;
+        model.transcribe(&args.input, &decoding_config, chunking)?
     };
 
     if args.debug {
@@ -550,30 +456,75 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parakeet_candle::parakeet::PreprocessArgs;
 
     #[test]
     fn stream_window_always_advances() {
         // Chunks <= 15 s used to get overlap == chunk and loop forever.
-        let pre: PreprocessArgs = serde_json::from_value(serde_json::json!({
-            "sample_rate": 16000,
-            "normalize": "per_feature",
-            "window_size": 0.025,
-            "window_stride": 0.01,
-            "window": "hann",
-            "features": 128,
-            "n_fft": 512,
-            "dither": 0.0
-        }))
-        .unwrap();
         for secs in [0.1, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 60.0, 600.0] {
             let (chunk, overlap) = stream_window(secs);
-            let window = chunk_window(chunk, overlap, &pre).unwrap();
             assert!(
-                window.advance > 0,
+                Chunking::new(chunk, overlap).is_ok(),
                 "stream_chunk_secs={secs} gave zero advance"
             );
         }
+    }
+
+    fn progress<'a>(tokens: &'a [AlignedToken], total: usize, done: bool) -> ChunkProgress<'a> {
+        ChunkProgress {
+            processed_secs: 0.0,
+            new_tokens: tokens,
+            total_tokens: total,
+            done,
+        }
+    }
+
+    #[test]
+    fn progressive_output_prints_tokens_then_one_newline() {
+        let token = |id, text: &str| AlignedToken {
+            id,
+            text: text.to_string(),
+            start: 0.0,
+            duration: 0.1,
+            confidence: 1.0,
+            end: 0.1,
+        };
+        let tokens = [token(1, " hi"), token(2, " there")];
+        let mut out = Vec::new();
+        print_progressive(&progress(&tokens, 2, false), &mut out).unwrap();
+        // Every token was printed before the end of input.
+        print_progressive(&progress(&[], 2, true), &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), " hi there\n");
+    }
+
+    #[test]
+    fn progressive_output_is_empty_without_tokens() {
+        let mut out = Vec::new();
+        print_progressive(&progress(&[], 0, false), &mut out).unwrap();
+        print_progressive(&progress(&[], 0, true), &mut out).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn progressive_output_reports_write_errors() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let token = AlignedToken {
+            id: 1,
+            text: " hi".to_string(),
+            start: 0.0,
+            duration: 0.1,
+            confidence: 1.0,
+            end: 0.1,
+        };
+        let tokens = [token];
+        assert!(print_progressive(&progress(&tokens, 1, false), &mut Full).is_err());
     }
 
     #[test]

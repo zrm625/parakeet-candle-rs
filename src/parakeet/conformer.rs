@@ -180,13 +180,50 @@ impl Convolution {
     }
 }
 
+/// A local attention window, in encoder frames on each side of a query frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalContext {
+    pub(crate) left: usize,
+    pub(crate) right: usize,
+}
+
+/// The encoder's self-attention, parsed once from `self_attention_model`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfAttentionKind {
+    /// Relative-position attention, optionally restricted to a local window.
+    RelPos { local: Option<LocalContext> },
+    /// Absolute-position attention.
+    Absolute,
+}
+
+impl SelfAttentionKind {
+    pub(crate) fn from_config(name: &str, att_context_size: Option<&[i64]>) -> Result<Self> {
+        match name {
+            "rel_pos" => Ok(Self::RelPos { local: None }),
+            "rel_pos_local_attn" => Ok(Self::RelPos {
+                local: att_context_size.and_then(|v| match v {
+                    &[left, right] if left >= 0 && right >= 0 => Some(LocalContext {
+                        left: left as usize,
+                        right: right as usize,
+                    }),
+                    _ => None,
+                }),
+            }),
+            "abs_pos" => Ok(Self::Absolute),
+            other => Err(candle::Error::Msg(format!(
+                "unsupported self_attention_model {other:?}; expected rel_pos, rel_pos_local_attn or abs_pos"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum SelfAttention {
     RelPos {
         attn: RelPositionMultiHeadAttention,
-        local_context: Option<(usize, usize)>,
+        local: Option<LocalContext>,
     },
-    Normal(MultiHeadAttention),
+    Absolute(MultiHeadAttention),
 }
 
 #[derive(Debug, Clone)]
@@ -206,15 +243,14 @@ fn build_local_attn_mask(
     q_len: usize,
     k_len: usize,
     offset: usize,
-    left: usize,
-    right: usize,
+    window: LocalContext,
     device: &candle::Device,
 ) -> Result<Tensor> {
     let mut data = vec![0f32; q_len * k_len];
     for i in 0..q_len {
         let center = i + offset;
-        let start = center.saturating_sub(left);
-        let end = (center + right).min(k_len.saturating_sub(1));
+        let start = center.saturating_sub(window.left);
+        let end = (center + window.right).min(k_len.saturating_sub(1));
         for j in 0..k_len {
             if j < start || j > end {
                 data[i * k_len + j] = f32::NEG_INFINITY;
@@ -225,33 +261,23 @@ fn build_local_attn_mask(
 }
 
 impl ConformerBlock {
-    fn load(args: &ConformerArgs, vb: VarBuilder) -> Result<Self> {
+    fn load(args: &ConformerArgs, attention: SelfAttentionKind, vb: VarBuilder) -> Result<Self> {
         let ff_hidden_dim = args.d_model * args.ff_expansion_factor;
         let norm_ff1 = layer_norm(args.d_model, vb.pp("norm_feed_forward1"))?;
         let ff1 = FeedForward::load(args.d_model, ff_hidden_dim, vb.pp("feed_forward1"))?;
 
         let norm_self_att = layer_norm(args.d_model, vb.pp("norm_self_att"))?;
-        let self_attn = match args.self_attention_model.as_str() {
-            "rel_pos" | "rel_pos_local_attn" => SelfAttention::RelPos {
+        let self_attn = match attention {
+            SelfAttentionKind::RelPos { local } => SelfAttention::RelPos {
                 attn: RelPositionMultiHeadAttention::load(
                     args.n_heads,
                     args.d_model,
                     args.use_bias,
                     vb.pp("self_attn"),
                 )?,
-                local_context: if args.self_attention_model == "rel_pos_local_attn" {
-                    args.att_context_size.as_ref().and_then(|v| {
-                        if v.len() == 2 && v[0] >= 0 && v[1] >= 0 {
-                            Some((v[0] as usize, v[1] as usize))
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                },
+                local,
             },
-            _ => SelfAttention::Normal(MultiHeadAttention::load(
+            SelfAttentionKind::Absolute => SelfAttention::Absolute(MultiHeadAttention::load(
                 args.n_heads,
                 args.d_model,
                 true,
@@ -280,89 +306,51 @@ impl ConformerBlock {
         })
     }
 
-    fn set_attention_model(&mut self, name: &str, context_size: Option<(usize, usize)>) {
-        if let SelfAttention::RelPos { local_context, .. } = &mut self.self_attn {
-            if name == "rel_pos_local_attn" {
-                *local_context = context_size;
-            } else {
-                *local_context = None;
-            }
-        }
-    }
-
+    /// `local_override` replaces the configured local window of
+    /// relative-position attention. It has no effect on absolute attention.
     fn forward(
         &self,
         x: &Tensor,
         pos_emb: Option<&Tensor>,
         mut cache: Option<&mut dyn CacheLike>,
+        local_override: Option<LocalContext>,
     ) -> Result<Tensor> {
         let mut x = x.clone();
         let ff1 = self.ff1.forward(&self.norm_ff1.forward(&x)?)?;
         x = (&x + &(&ff1 * 0.5)?)?;
 
         let x_norm = self.norm_self_att.forward(&x)?;
-        let attn_out = if let Some(cache) = cache.as_deref_mut() {
-            match &self.self_attn {
-                SelfAttention::RelPos {
-                    attn,
-                    local_context,
-                } => {
-                    let pos_emb = pos_emb
-                        .ok_or_else(|| candle::Error::Msg("pos_emb required".to_string()))?;
-                    let mask = if let Some(&(left, right)) = local_context.as_ref() {
+        // Reborrow the cache for attention, then hand it to the convolution.
+        let attn_cache = cache.as_deref_mut().map(|c| c as &mut dyn CacheLike);
+        let attn_out = match &self.self_attn {
+            SelfAttention::RelPos { attn, local } => {
+                let pos_emb =
+                    pos_emb.ok_or_else(|| candle::Error::Msg("pos_emb required".to_string()))?;
+                let mask = match local_override.or(*local) {
+                    Some(window) => {
                         let q_len = x_norm.dims3()?.1;
-                        let k_len = cache.cached_len() + q_len;
-                        let offset = k_len.saturating_sub(q_len);
+                        let offset = attn_cache.as_deref().map_or(0, |c| c.cached_len());
                         Some(build_local_attn_mask(
                             q_len,
-                            k_len,
+                            offset + q_len,
                             offset,
-                            left,
-                            right,
+                            window,
                             x.device(),
                         )?)
-                    } else {
-                        None
-                    };
-                    attn.forward(
-                        &x_norm,
-                        &x_norm,
-                        &x_norm,
-                        pos_emb,
-                        mask.as_ref(),
-                        Some(cache),
-                    )?
-                }
-                SelfAttention::Normal(attn) => {
-                    attn.forward(&x_norm, &x_norm, &x_norm, None, Some(cache))?
-                }
+                    }
+                    None => None,
+                };
+                attn.forward(
+                    &x_norm,
+                    &x_norm,
+                    &x_norm,
+                    pos_emb,
+                    mask.as_ref(),
+                    attn_cache,
+                )?
             }
-        } else {
-            match &self.self_attn {
-                SelfAttention::RelPos {
-                    attn,
-                    local_context,
-                } => {
-                    let pos_emb = pos_emb
-                        .ok_or_else(|| candle::Error::Msg("pos_emb required".to_string()))?;
-                    let mask = if let Some(&(left, right)) = local_context.as_ref() {
-                        let q_len = x_norm.dims3()?.1;
-                        Some(build_local_attn_mask(
-                            q_len,
-                            q_len,
-                            0,
-                            left,
-                            right,
-                            x.device(),
-                        )?)
-                    } else {
-                        None
-                    };
-                    attn.forward(&x_norm, &x_norm, &x_norm, pos_emb, mask.as_ref(), None)?
-                }
-                SelfAttention::Normal(attn) => {
-                    attn.forward(&x_norm, &x_norm, &x_norm, None, None)?
-                }
+            SelfAttention::Absolute(attn) => {
+                attn.forward(&x_norm, &x_norm, &x_norm, None, attn_cache)?
             }
         };
 
@@ -572,14 +560,18 @@ pub(crate) struct Conformer {
 impl Conformer {
     pub(crate) fn load(args: ConformerArgs, vb: VarBuilder) -> Result<Self> {
         let device = vb.device().clone();
-        let pos_enc = match args.self_attention_model.as_str() {
-            "rel_pos" | "rel_pos_local_attn" => Some(RelPositionalEncoding::new(
+        let attention = SelfAttentionKind::from_config(
+            &args.self_attention_model,
+            args.att_context_size.as_deref(),
+        )?;
+        let pos_enc = match attention {
+            SelfAttentionKind::RelPos { .. } => Some(RelPositionalEncoding::new(
                 args.d_model,
                 args.pos_emb_max_len,
                 args.xscaling,
                 &device,
             )?),
-            _ => None,
+            SelfAttentionKind::Absolute => None,
         };
 
         let pre_encode = if args.subsampling_factor > 1 {
@@ -600,7 +592,11 @@ impl Conformer {
 
         let mut layers = Vec::with_capacity(args.n_layers);
         for i in 0..args.n_layers {
-            layers.push(ConformerBlock::load(&args, vb.pp(format!("layers.{i}")))?);
+            layers.push(ConformerBlock::load(
+                &args,
+                attention,
+                vb.pp(format!("layers.{i}")),
+            )?);
         }
 
         Ok(Self {
@@ -610,52 +606,34 @@ impl Conformer {
         })
     }
 
-    pub(crate) fn set_attention_model(&mut self, name: &str, context_size: Option<(usize, usize)>) {
-        if name == "rel_pos_local_attn" {
-            for layer in &mut self.layers {
-                layer.set_attention_model(name, context_size);
-            }
-        } else {
-            for layer in &mut self.layers {
-                layer.set_attention_model(name, None);
-            }
-        }
-    }
-
     pub(crate) fn num_layers(&self) -> usize {
         self.layers.len()
     }
 
-    pub(crate) fn forward(
-        &mut self,
-        x: &Tensor,
-        lengths: Option<&Tensor>,
-    ) -> Result<(Tensor, Tensor)> {
-        self.forward_inner::<ConformerCache>(x, lengths, None)
+    /// Encodes a whole (B, T, F) log-mel batch with the configured attention.
+    pub(crate) fn forward(&mut self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        self.forward_inner::<ConformerCache>(x, None, None)
     }
 
+    /// Encodes the next streaming window, reading and updating one cache per
+    /// layer. `local_override` replaces the configured local attention window.
     pub(crate) fn forward_with_cache<C: CacheLike>(
         &mut self,
         x: &Tensor,
-        lengths: Option<&Tensor>,
         cache: &mut [C],
+        local_override: Option<LocalContext>,
     ) -> Result<(Tensor, Tensor)> {
-        self.forward_inner::<C>(x, lengths, Some(cache))
+        self.forward_inner::<C>(x, Some(cache), local_override)
     }
 
     fn forward_inner<C: CacheLike>(
         &mut self,
         x: &Tensor,
-        lengths: Option<&Tensor>,
         mut cache: Option<&mut [C]>,
+        local_override: Option<LocalContext>,
     ) -> Result<(Tensor, Tensor)> {
-        let lengths = if let Some(lengths) = lengths {
-            lengths.clone()
-        } else {
-            let b = x.dims3()?.0;
-            let len = x.dims3()?.1 as i64;
-            Tensor::from_vec(vec![len; b], (b,), x.device())?
-        };
+        let (b, t, _) = x.dims3()?;
+        let lengths = Tensor::from_vec(vec![t as i64; b], (b,), x.device())?;
 
         let (mut x, out_lengths) = match &self.pre_encode {
             PreEncode::Subsampling(pre) => pre.forward(x, &lengths)?,
@@ -675,14 +653,72 @@ impl Conformer {
 
         if let Some(cache) = cache.as_mut() {
             for (layer, cache) in self.layers.iter().zip(cache.iter_mut()) {
-                x = layer.forward(&x, pos_emb.as_ref(), Some(cache))?;
+                x = layer.forward(&x, pos_emb.as_ref(), Some(cache), local_override)?;
             }
         } else {
             for layer in &self.layers {
-                x = layer.forward(&x, pos_emb.as_ref(), None)?;
+                x = layer.forward(&x, pos_emb.as_ref(), None, local_override)?;
             }
         }
 
         Ok((x, out_lengths))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_kind_parses_known_names() {
+        assert_eq!(
+            SelfAttentionKind::from_config("rel_pos", Some(&[70, 1])).unwrap(),
+            SelfAttentionKind::RelPos { local: None }
+        );
+        assert_eq!(
+            SelfAttentionKind::from_config("rel_pos_local_attn", Some(&[70, 1])).unwrap(),
+            SelfAttentionKind::RelPos {
+                local: Some(LocalContext { left: 70, right: 1 })
+            }
+        );
+        assert_eq!(
+            SelfAttentionKind::from_config("abs_pos", None).unwrap(),
+            SelfAttentionKind::Absolute
+        );
+    }
+
+    #[test]
+    fn attention_kind_ignores_invalid_local_context() {
+        for ctx in [
+            None,
+            Some(&[-1i64, 1][..]),
+            Some(&[1][..]),
+            Some(&[1, 2, 3][..]),
+        ] {
+            assert_eq!(
+                SelfAttentionKind::from_config("rel_pos_local_attn", ctx).unwrap(),
+                SelfAttentionKind::RelPos { local: None },
+                "{ctx:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attention_kind_rejects_unknown_names() {
+        assert!(SelfAttentionKind::from_config("rel_pos_typo", None).is_err());
+        assert!(SelfAttentionKind::from_config("", None).is_err());
+    }
+
+    #[test]
+    fn local_mask_matches_uncached_and_cached_offsets() {
+        let window = LocalContext { left: 1, right: 0 };
+        let m = build_local_attn_mask(2, 4, 2, window, &candle::Device::Cpu)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let inf = f32::NEG_INFINITY;
+        assert_eq!(m, vec![inf, 0.0, 0.0, inf, inf, inf, 0.0, 0.0]);
     }
 }

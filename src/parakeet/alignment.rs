@@ -192,24 +192,32 @@ pub fn sentences_to_result(sentences: &[AlignedSentence]) -> AlignedResult {
 /// have the same id and their start times differ by less than half of it.
 ///
 /// Keeps `a` up to the longest contiguous run of matching tokens in the
-/// overlap, then continues with `b`. If the chunks do not overlap, or either
-/// overlap region has fewer than two tokens, splits at the midpoint between
-/// the end of `a` and the start of `b`.
-///
-/// # Errors
-///
-/// Returns an error if the longest run is shorter than half of `a`'s overlap
-/// tokens. Fall back to [`merge_longest_common_subsequence`] in that case.
-pub fn merge_longest_contiguous(
+/// overlap, then continues with `b`. If that run covers fewer than half of
+/// `a`'s overlap tokens, uses the longest common subsequence instead. If the
+/// chunks do not overlap, or either overlap region has fewer than two
+/// tokens, splits at the midpoint between the end of `a` and the start of
+/// `b`.
+#[must_use]
+pub(crate) fn merge_overlapping(
     a: &[AlignedToken],
     b: &[AlignedToken],
     overlap_duration: f64,
-) -> Result<Vec<AlignedToken>, String> {
+) -> Vec<AlignedToken> {
+    merge_longest_contiguous(a, b, overlap_duration)
+        .unwrap_or_else(|| merge_longest_common_subsequence(a, b, overlap_duration))
+}
+
+/// Returns `None` when the longest contiguous run is too short to trust.
+fn merge_longest_contiguous(
+    a: &[AlignedToken],
+    b: &[AlignedToken],
+    overlap_duration: f64,
+) -> Option<Vec<AlignedToken>> {
     if a.is_empty() {
-        return Ok(b.to_vec());
+        return Some(b.to_vec());
     }
     if b.is_empty() {
-        return Ok(a.to_vec());
+        return Some(a.to_vec());
     }
 
     let a_end_time = a.last().unwrap().end;
@@ -218,7 +226,7 @@ pub fn merge_longest_contiguous(
     if a_end_time <= b_start_time {
         let mut out = a.to_vec();
         out.extend_from_slice(b);
-        return Ok(out);
+        return Some(out);
     }
 
     let overlap_a: Vec<_> = a
@@ -239,7 +247,7 @@ pub fn merge_longest_contiguous(
         let mut out: Vec<AlignedToken> =
             a.iter().filter(|t| t.end <= cutoff_time).cloned().collect();
         out.extend(b.iter().filter(|t| t.start >= cutoff_time).cloned());
-        return Ok(out);
+        return Some(out);
     }
 
     let mut best_contiguous: Vec<(usize, usize)> = Vec::new();
@@ -268,7 +276,7 @@ pub fn merge_longest_contiguous(
     }
 
     if best_contiguous.len() < enough_pairs {
-        return Err(format!("no pairs exceeding {enough_pairs}"));
+        return None;
     }
 
     let a_start_idx = a.len() - overlap_a.len();
@@ -301,18 +309,10 @@ pub fn merge_longest_contiguous(
     }
 
     result.extend_from_slice(&b[lcs_indices_b.last().unwrap() + 1..]);
-    Ok(result)
+    Some(result)
 }
 
-/// Merges the tokens of two overlapping audio chunks, `a` followed by `b`,
-/// using the longest common subsequence of matching tokens in the overlap.
-///
-/// Inputs follow the same rules as [`merge_longest_contiguous`]. This merge
-/// never fails, so use it as the fallback when the contiguous merge returns
-/// an error. With no matching tokens, it splits at the midpoint between the
-/// end of `a` and the start of `b`.
-#[must_use]
-pub fn merge_longest_common_subsequence(
+fn merge_longest_common_subsequence(
     a: &[AlignedToken],
     b: &[AlignedToken],
     overlap_duration: f64,
@@ -577,9 +577,15 @@ mod tests {
         ];
         // Contiguous should fail (max contiguous run is 1, threshold is 2)
         let contiguous_result = merge_longest_contiguous(&a, &b, 2.0);
-        assert!(contiguous_result.is_err(), "contiguous should fail here");
+        assert!(contiguous_result.is_none(), "contiguous should fail here");
 
         let lcs_result = merge_longest_common_subsequence(&a, &b, 2.0);
+        let merged = merge_overlapping(&a, &b, 2.0);
+        assert_eq!(
+            merged.iter().map(|t| t.id).collect::<Vec<_>>(),
+            lcs_result.iter().map(|t| t.id).collect::<Vec<_>>(),
+            "merge_overlapping must fall back to LCS"
+        );
         let ids: Vec<usize> = lcs_result.iter().map(|t| t.id).collect();
         assert!(ids.contains(&0), "should have token 0 from a");
         assert!(ids.contains(&4), "should have token 4 from b");
