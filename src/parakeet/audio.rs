@@ -88,6 +88,24 @@ pub struct PreprocessArgs {
     mag_power: f64,
 }
 
+/// Converts a config duration in seconds to whole samples, truncating as
+/// NeMo does. The result is at least one sample and fits in `usize`.
+fn duration_to_samples(
+    name: &str,
+    secs: f64,
+    sample_rate: usize,
+) -> std::result::Result<usize, String> {
+    let samples = secs * sample_rate as f64;
+    // `usize::MAX as f64` rounds up to 2^64, so `<` excludes saturation.
+    if !(samples >= 1.0 && samples < usize::MAX as f64) {
+        return Err(format!(
+            "{name} = {secs} s is {samples} samples at {sample_rate} Hz; \
+             it must be at least one sample and finite"
+        ));
+    }
+    Ok(samples as usize)
+}
+
 impl TryFrom<RawPreprocessArgs> for PreprocessArgs {
     type Error = String;
 
@@ -95,33 +113,8 @@ impl TryFrom<RawPreprocessArgs> for PreprocessArgs {
         if raw.sample_rate == 0 {
             return Err("sample_rate must be > 0".to_string());
         }
-        if !(raw.window_size.is_finite() && raw.window_size > 0.0) {
-            return Err(format!(
-                "window_size must be a positive number of seconds, got {}",
-                raw.window_size
-            ));
-        }
-        if !(raw.window_stride.is_finite() && raw.window_stride > 0.0) {
-            return Err(format!(
-                "window_stride must be a positive number of seconds, got {}",
-                raw.window_stride
-            ));
-        }
-        // NeMo truncates both lengths to whole samples.
-        let win_length = (raw.window_size * raw.sample_rate as f64) as usize;
-        let hop_length = (raw.window_stride * raw.sample_rate as f64) as usize;
-        if win_length == 0 {
-            return Err(format!(
-                "window_size {} s is shorter than one sample at {} Hz",
-                raw.window_size, raw.sample_rate
-            ));
-        }
-        if hop_length == 0 {
-            return Err(format!(
-                "window_stride {} s is shorter than one sample at {} Hz",
-                raw.window_stride, raw.sample_rate
-            ));
-        }
+        let win_length = duration_to_samples("window_size", raw.window_size, raw.sample_rate)?;
+        let hop_length = duration_to_samples("window_stride", raw.window_stride, raw.sample_rate)?;
         if !raw.n_fft.is_power_of_two() {
             return Err(format!(
                 "n_fft must be a positive power of 2, got {}",
@@ -575,6 +568,11 @@ fn mel_filterbank(sr: usize, n_fft: usize, n_mels: usize) -> Vec<f32> {
 }
 
 fn window_values(kind: Window, len: usize) -> Vec<f32> {
+    // Every formula below divides by `len` or `len - 1`. torch gives a
+    // one-sample window of any kind the value 1.
+    if len == 1 {
+        return vec![1.0];
+    }
     match kind {
         // Periodic form: 2π·i/N (matches torch.hann_window(periodic=True) / NeMo)
         Window::Hann => (0..len)
@@ -863,6 +861,19 @@ mod tests {
     }
 
     #[test]
+    fn one_sample_windows_are_one() {
+        for kind in [
+            Window::Hann,
+            Window::Hamming,
+            Window::Blackman,
+            Window::Bartlett,
+            Window::None,
+        ] {
+            assert_eq!(window_values(kind, 1), vec![1.0], "{kind:?}");
+        }
+    }
+
+    #[test]
     fn window_none_is_rectangular() {
         assert_eq!(window_values(Window::None, 4), vec![1.0; 4]);
     }
@@ -970,8 +981,15 @@ mod tests {
     /// Positive durations shorter than one sample truncate to zero samples.
     #[test]
     fn preprocess_args_sub_sample_lengths() {
-        assert_rejected("window_stride", 1e-5.into(), "shorter than one sample");
-        assert_rejected("window_size", 1e-5.into(), "shorter than one sample");
+        assert_rejected("window_stride", 1e-5.into(), "window_stride");
+        assert_rejected("window_size", 1e-5.into(), "window_size");
+    }
+
+    /// A duration too long for `usize` would saturate instead of failing.
+    #[test]
+    fn preprocess_args_unrepresentable_lengths() {
+        assert_rejected("window_stride", 1e100.into(), "window_stride");
+        assert_rejected("window_stride", 2e15.into(), "window_stride");
     }
 
     #[test]
