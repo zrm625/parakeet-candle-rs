@@ -22,6 +22,9 @@ Usage (from the repository root, in a throwaway venv outside the repo):
     VIRTUAL_ENV=/tmp/parakeet-ref uv pip install -r tests/fixtures/requirements.txt
     /tmp/parakeet-ref/bin/python tests/fixtures/generate_reference.py
 
+Add `--architectures` to write only architectures.json, the RNNT, CTC and
+TDT-CTC transcripts for tests/architectures.rs.
+
 To rebuild the audio clip from the LibriVox source, add
 `--source-mp3 art_of_war_01-02_sun_tzu_64kb.mp3` (needs ffmpeg). See
 tests/fixtures/README.md for the source URL and checksum.
@@ -67,6 +70,14 @@ ENCODER_ROW_FRAMES = [0, 1, 10, 25, 44, 60, 80, 87]
 # so the rotating KV cache never wraps. (64, 16) wraps within the 7 s clip.
 STREAM_CONFIGS = [((256, 256), 1, 0.5), ((128, 16), 1, 0.5), ((64, 16), 1, 0.5)]
 BEAM_SIZE = 5
+
+# The other architectures the README lists, for the smoke tests in
+# tests/architectures.rs: (model id, revision, architecture).
+ARCHITECTURE_MODELS = [
+    ("mlx-community/parakeet-rnnt-0.6b", "3345306d07196a53242f9b00c0af75b177da5697", "rnnt"),
+    ("mlx-community/parakeet-ctc-0.6b", "cab8442993d67d7343d5d41971203cf663dc7009", "ctc"),
+    ("mlx-community/parakeet-tdt_ctc-110m", "d62547387c356a1ab6bb3d85d98b2103f655282e", "tdt_ctc"),
+]
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "reference"
 CLIP_PATH = FIXTURE_DIR / "librivox_7s.flac"
@@ -163,10 +174,10 @@ def install_cpu_local_attention() -> None:
     RelPositionMultiHeadLocalAttention.matmul_pv = _local_pv
 
 
-def load_model():
+def load_model(model_id: str = MODEL_ID, revision: str = MODEL_REVISION):
     """parakeet_mlx.from_pretrained, pinned to a revision and cast to float32."""
-    config_path = hf_hub_download(MODEL_ID, "config.json", revision=MODEL_REVISION)
-    weights_path = hf_hub_download(MODEL_ID, "model.safetensors", revision=MODEL_REVISION)
+    config_path = hf_hub_download(model_id, "config.json", revision=revision)
+    weights_path = hf_hub_download(model_id, "model.safetensors", revision=revision)
     with open(config_path) as f:
         config = json.load(f)
     model = from_config(config)
@@ -199,15 +210,66 @@ def decode(model, features, lengths, decoding) -> dict:
     return result_dict(sentences_to_result(tokens_to_sentences(hyps[0], config.sentence)))
 
 
+def clip_samples(sample_rate: int) -> np.ndarray:
+    """The committed clip as float32, after checking its PCM checksum."""
+    audio_i16, sr = sf.read(CLIP_PATH, dtype="<i2")
+    assert hashlib.sha256(audio_i16.tobytes()).hexdigest() == CLIP_PCM_SHA256
+    assert sr == sample_rate, (sr, sample_rate)
+    return (audio_i16.astype(np.float32) / 32768.0).astype(np.float32)
+
+
+def architecture_references() -> None:
+    """Greedy transcripts of the clip for ARCHITECTURE_MODELS.
+
+    Each model runs end to end, from the float32 samples through the
+    true-magnitude log-mel, as the Rust smoke tests do.
+    """
+    models = []
+    for model_id, revision, architecture in ARCHITECTURE_MODELS:
+        model, config = load_model(model_id, revision)
+        pre = model.preprocessor_config
+        assert pre.window == "hann" and pre.normalize == "per_feature" and pre.pad_to == 0
+        mel = get_logmel(mx.array(clip_samples(pre.sample_rate)), pre)
+        result = model.generate(mel)[0]
+        print(f"{architecture:8}:", result.text)
+        models.append(
+            {
+                "model_id": model_id,
+                "model_revision": revision,
+                "architecture": architecture,
+                "greedy": result_dict(result),
+            }
+        )
+    summary = {
+        "generator": "tests/fixtures/generate_reference.py --architectures",
+        "versions": {pkg: version(pkg) for pkg in ["parakeet-mlx", "mlx", "mlx-cpu", "numpy"]},
+        "dtype": "float32",
+        "device": "cpu",
+        "audio": CLIP_PATH.name,
+        "models": models,
+    }
+    with open(FIXTURE_DIR / "architectures.json", "w") as f:
+        json.dump(summary, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--source-mp3", type=Path, help="rebuild the audio clip first")
+    parser.add_argument(
+        "--architectures",
+        action="store_true",
+        help="only write architectures.json, the RNNT, CTC and TDT-CTC transcripts",
+    )
     args = parser.parse_args()
 
     if args.source_mp3 is not None:
         make_clip(args.source_mp3)
 
     mx.set_default_device(mx.cpu)
+    if args.architectures:
+        architecture_references()
+        return
     install_cpu_local_attention()
 
     model, config = load_model()
@@ -215,10 +277,8 @@ def main() -> None:
     assert pre.window == "hann" and pre.normalize == "per_feature" and pre.pad_to == 0
     parakeet_mlx.parakeet.get_logmel = get_logmel
 
-    audio_i16, sr = sf.read(CLIP_PATH, dtype="<i2")
-    assert hashlib.sha256(audio_i16.tobytes()).hexdigest() == CLIP_PCM_SHA256
-    assert sr == pre.sample_rate, (sr, pre.sample_rate)
-    audio = (audio_i16.astype(np.float32) / 32768.0).astype(np.float32)
+    sr = pre.sample_rate
+    audio = clip_samples(sr)
     audio_mx = mx.array(audio)
 
     # Log-mel features. The f16 copy is what the Rust tests read; the encoder

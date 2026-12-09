@@ -148,8 +148,9 @@ struct AuxCtcConfig {
 enum DecoderSpec {
     Tdt {
         config: TdtConfig,
-        /// The auxiliary CTC head of a hybrid model. It is loaded only to
-        /// check that the checkpoint is complete.
+        /// The auxiliary CTC head of a hybrid model, stored under
+        /// `ctc_decoder` as in NeMo. It is loaded only to check that the
+        /// checkpoint is complete.
         aux_ctc: Option<ConvASRDecoderArgs>,
     },
     Rnnt(RnntConfig),
@@ -208,7 +209,7 @@ impl DecoderSpec {
             Self::Tdt { config, aux_ctc } => {
                 let transducer = load_transducer(&config.decoder, &config.joint, vb)?;
                 if let Some(aux_ctc) = aux_ctc {
-                    ConvASRDecoder::load(&aux_ctc, vb.pp("aux_ctc").pp("decoder"))?;
+                    ConvASRDecoder::load(&aux_ctc, vb.pp("ctc_decoder"))?;
                 }
                 Box::new(TdtDecoder {
                     transducer,
@@ -434,7 +435,66 @@ impl ParakeetModel {
     }
 }
 
+/// Parses the text of a NeMo `config.json` for [`from_config_value`].
+///
+/// NeMo writes `config.json` with Python's `json` module, which spells
+/// non-finite floats as the bare words `NaN`, `Infinity` and `-Infinity`.
+/// Standard JSON has no such values, so `serde_json` rejects the file; the
+/// config of `mlx-community/parakeet-ctc-0.6b`, for example, sets a beam
+/// search weight to `-Infinity`. This parser reads each of those words as
+/// a string holding it, for example `"-Infinity"`. The model never reads
+/// those fields, and a field it does read fails to load with a type error
+/// instead of taking a wrong value.
+pub fn parse_config(json: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(&quote_non_finite(json)).map_err(candle::Error::wrap)
+}
+
+/// Quotes Python's non-finite float constants outside JSON strings.
+fn quote_non_finite(json: &str) -> String {
+    // `-Infinity` comes first so that its sign is quoted with it.
+    const CONSTANTS: [&str; 3] = ["-Infinity", "Infinity", "NaN"];
+    let bytes = json.as_bytes();
+    let mut out = String::with_capacity(json.len());
+    let mut copied = 0;
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_string {
+            match bytes[i] {
+                // Skip the escaped byte, which may be a quote.
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+        } else if let Some(constant) = CONSTANTS
+            .iter()
+            .find(|c| bytes[i..].starts_with(c.as_bytes()))
+        {
+            // Every constant starts with an ASCII byte, so `i` is a char
+            // boundary.
+            out.push_str(&json[copied..i]);
+            out.push('"');
+            out.push_str(constant);
+            out.push('"');
+            i += constant.len();
+            copied = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&json[copied..]);
+    out
+}
+
 /// Loads a model from a NeMo `config.json` value and its weights.
+///
+/// Read `config.json` with [`parse_config`], which accepts the non-finite
+/// numbers that NeMo configs can contain.
 pub fn from_config_value(config: serde_json::Value, vb: VarBuilder) -> Result<ParakeetModel> {
     let target = config
         .get("target")
@@ -782,6 +842,32 @@ mod tests {
             hybrid,
             "aux_ctc.decoder.num_classes is 3 but aux_ctc.decoder.vocabulary has 2 entries",
         );
+    }
+
+    #[test]
+    fn parse_config_quotes_python_non_finite_numbers() {
+        let config = parse_config(
+            r#"{"a": -Infinity, "b": [NaN,Infinity], "NaN": "x \" -Infinity NaN", "c": -1.5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "a": "-Infinity",
+                "b": ["NaN", "Infinity"],
+                "NaN": "x \" -Infinity NaN",
+                "c": -1.5,
+            })
+        );
+    }
+
+    #[test]
+    fn non_finite_value_in_a_read_field_is_rejected() {
+        let mut text = config(Architecture::Rnnt).to_string();
+        text = text.replace(r#""max_symbols":10"#, r#""max_symbols":Infinity"#);
+        assert!(text.contains("Infinity"));
+        let err = load_error(parse_config(&text).unwrap());
+        assert!(err.contains("invalid type: string \"Infinity\""), "{err}");
     }
 
     #[test]

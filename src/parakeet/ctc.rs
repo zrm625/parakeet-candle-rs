@@ -2,6 +2,7 @@ use candle::{D, Result, Tensor};
 use candle_nn::{Conv1d, Conv1dConfig, Module, VarBuilder, ops::log_softmax};
 
 use crate::parakeet::alignment::AlignedToken;
+use crate::parakeet::conformer::load_conv1d_weight;
 use crate::parakeet::decoder::{Decoder, DecoderState, confidence_from_span};
 use crate::parakeet::model::DecodingConfig;
 use crate::parakeet::tokenizer;
@@ -43,7 +44,11 @@ pub(crate) struct ConvASRDecoder {
 impl ConvASRDecoder {
     /// Loads the head of `args`, which [`ConvASRDecoderArgs::validate`] has
     /// accepted: one output per vocabulary entry, plus blank.
+    ///
+    /// `vb` is the head's prefix. As in NeMo, its only layer is the 1-wide
+    /// convolution `decoder_layers.0`.
     pub(crate) fn load(args: &ConvASRDecoderArgs, vb: VarBuilder) -> Result<Self> {
+        let vb = vb.pp("decoder_layers").pp(0);
         let num_classes = args.vocabulary.len() + 1;
         let cfg = Conv1dConfig {
             padding: 0,
@@ -52,7 +57,7 @@ impl ConvASRDecoder {
             dilation: 1,
             cudnn_fwd_algo: None,
         };
-        let weight = vb.get((num_classes, args.feat_in, 1), "weight")?;
+        let weight = load_conv1d_weight(&vb, "weight", num_classes, args.feat_in, 1)?;
         let bias = vb.get((num_classes,), "bias")?;
         let conv = Conv1d::new(weight, Some(bias), cfg);
         Ok(Self { conv })
