@@ -488,9 +488,10 @@ enum StreamExpect {
     /// the streamed features in one pass, with no windows at all, gives
     /// only "This is a LibriVox recording." parakeet-mlx loses half of
     /// the second sentence too (6/13 word edits). The stream must reproduce the
-    /// offline first sentence exactly.
+    /// offline first sentence exactly, and make at most one word edit more
+    /// than the first sentence alone does against the whole transcript.
     ///
-    /// There is no word-edit budget against parakeet-mlx here. parakeet-mlx
+    /// The budget is not relative to parakeet-mlx here. parakeet-mlx
     /// restarts TDT decoding at frame 0 of every window, dropping the rest
     /// of the last duration, and that extra decode position per window
     /// recovers some words from these features. This crate carries the
@@ -569,6 +570,16 @@ fn check_streaming(
             if actual != expected {
                 return Some(format!(
                     "{label}: first sentence differs from the offline transcript"
+                ));
+            }
+            let first_sentence: String = offline.tokens[..=first]
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect();
+            let budget = word_edits(&offline.text, &first_sentence) + 1;
+            if rust_edits > budget {
+                return Some(format!(
+                    "{label}: Rust {rust_edits} word edits, budget {budget}"
                 ));
             }
         }
