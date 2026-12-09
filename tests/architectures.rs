@@ -401,33 +401,8 @@ fn hybrid_without_ctc_head_fails_to_load() {
 /// JSON rejects.
 #[test]
 fn config_with_python_non_finite_numbers_loads() {
-    let mut config = serde_json::to_string_pretty(&json!({
-        "target": "nemo.collections.asr.models.ctc_bpe_models.EncDecCTCModelBPE",
-        "decoder": { "feat_in": D_MODEL, "num_classes": -1, "vocabulary": VOCABULARY },
-        "preprocessor": {
-            "sample_rate": 16_000,
-            "normalize": "per_feature",
-            "window_size": 0.025,
-            "window_stride": 0.01,
-            "window": "hann",
-            "features": 8,
-            "n_fft": 512,
-        },
-        "encoder": {
-            "feat_in": 8,
-            "n_layers": 1,
-            "d_model": D_MODEL,
-            "n_heads": 2,
-            "ff_expansion_factor": 2,
-            "subsampling_factor": SUBSAMPLING,
-            "self_attention_model": "rel_pos",
-            "subsampling": "dw_striding",
-            "conv_kernel_size": 3,
-            "subsampling_conv_channels": 4,
-            "pos_emb_max_len": 5000,
-        },
-    }))
-    .unwrap();
+    let (config, tensors) = synthetic(Architecture::Ctc, true);
+    let mut config = config.to_string();
     config.pop(); // the closing brace
     config.push_str(
         r#", "decoding": { "beam": { "unk_weight": -Infinity, "x": [NaN, Infinity] } } }"#,
@@ -435,7 +410,7 @@ fn config_with_python_non_finite_numbers_loads() {
     assert!(serde_json::from_str::<serde_json::Value>(&config).is_err());
     let config = parse_config(&config).unwrap();
     assert_eq!(config["decoding"]["beam"]["unk_weight"], "-Infinity");
-    let model = from_config_value(config, VarBuilder::zeros(DType::F32, &Device::Cpu)).unwrap();
+    let (model, _) = load(config, tensors).unwrap();
     assert_eq!(model.architecture(), Architecture::Ctc);
 }
 

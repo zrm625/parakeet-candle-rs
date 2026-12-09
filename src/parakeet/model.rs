@@ -443,8 +443,9 @@ impl ParakeetModel {
 /// config of `mlx-community/parakeet-ctc-0.6b`, for example, sets a beam
 /// search weight to `-Infinity`. This parser reads each of those words as
 /// a string holding it, for example `"-Infinity"`. The model never reads
-/// those fields, and a field it does read fails to load with a type error
-/// instead of taking a wrong value.
+/// those fields. A numeric field that it does read fails to load with a
+/// type error instead of taking a wrong value; a string field, such as a
+/// vocabulary entry, reads the word as text.
 pub fn parse_config(json: &str) -> Result<serde_json::Value> {
     serde_json::from_str(&quote_non_finite(json)).map_err(candle::Error::wrap)
 }
