@@ -1,0 +1,183 @@
+//! Cached streaming against offline decoding, with tiny models whose
+//! weights are all zero. Zero weights make every frame's logits equal, so
+//! each decoder makes the same choice on every frame whatever the audio:
+//!
+//! - CTC labels every frame token 0, which collapses into a single token.
+//! - TDT emits token 0 with the first duration on every step.
+//!
+//! So the streamed tokens must equal the offline ones exactly, which checks
+//! the decoder state carried across decode calls and the audio decoded at
+//! the end of the stream.
+
+use candle::{DType, Device};
+use candle_nn::VarBuilder;
+use parakeet_candle_rs::parakeet::{
+    AlignedResult, DecodingConfig, ParakeetModel, StreamingAttention, StreamingConfig,
+    from_config_value, get_logmel,
+};
+use serde_json::json;
+
+/// `window_stride` 0.01 s at 16 kHz.
+const HOP: usize = 160;
+const SUBSAMPLING: usize = 8;
+/// Seconds per encoder frame.
+const FRAME_SECS: f64 = (SUBSAMPLING * HOP) as f64 / 16_000.0;
+
+fn tiny_model(decoder: serde_json::Value) -> ParakeetModel {
+    let mut config = json!({
+        "preprocessor": {
+            "sample_rate": 16_000,
+            "normalize": "per_feature",
+            "window_size": 0.025,
+            "window_stride": 0.01,
+            "window": "hann",
+            "features": 8,
+            "n_fft": 512,
+        },
+        "encoder": {
+            "feat_in": 8,
+            "n_layers": 1,
+            "d_model": 8,
+            "n_heads": 2,
+            "ff_expansion_factor": 2,
+            "subsampling_factor": SUBSAMPLING,
+            "self_attention_model": "rel_pos",
+            "subsampling": "dw_striding",
+            "conv_kernel_size": 3,
+            "subsampling_conv_channels": 4,
+            "pos_emb_max_len": 5000,
+        },
+    });
+    for (key, value) in decoder.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+    from_config_value(config, vb).unwrap()
+}
+
+fn ctc_model() -> ParakeetModel {
+    tiny_model(json!({
+        "target": "nemo.collections.asr.models.ctc_bpe_models.EncDecCTCModelBPE",
+        "decoder": { "feat_in": 8, "num_classes": 2, "vocabulary": ["a", "b"] },
+    }))
+}
+
+/// A TDT model that emits "a" with duration 3 on every step.
+fn tdt_model() -> ParakeetModel {
+    tiny_model(json!({
+        "target": "nemo.collections.asr.models.rnnt_bpe_models.EncDecRNNTBPEModel",
+        "model_defaults": { "tdt_durations": [3, 1] },
+        "decoding": {
+            "model_type": "tdt",
+            "durations": [3, 1],
+            "greedy": { "max_symbols": 10 },
+        },
+        "decoder": {
+            "blank_as_pad": true,
+            "vocab_size": 2,
+            "prednet": { "pred_hidden": 4, "pred_rnn_layers": 1 },
+        },
+        "joint": {
+            "num_classes": 2,
+            "vocabulary": ["a", "b"],
+            "num_extra_outputs": 2,
+            "jointnet": {
+                "joint_hidden": 4,
+                "activation": "relu",
+                "encoder_hidden": 8,
+                "pred_hidden": 4,
+            },
+        },
+    }))
+}
+
+/// `len` samples of a tone. Zero weights ignore the audio, but the front
+/// end needs a non-constant signal to normalize.
+fn tone(len: usize) -> Vec<f32> {
+    (0..len).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()
+}
+
+fn offline(model: &ParakeetModel, audio: &[f32]) -> AlignedResult {
+    let mel = get_logmel(audio, model.preprocessor_config(), &Device::Cpu).unwrap();
+    model
+        .generate(&mel, &DecodingConfig::default())
+        .unwrap()
+        .swap_remove(0)
+}
+
+/// Streams `audio` in `chunk`-sample pieces with a lookahead of two encoder
+/// frames, then finalizes.
+fn stream(model: &ParakeetModel, audio: &[f32], chunk: usize) -> AlignedResult {
+    let config = StreamingConfig {
+        left_context: 16,
+        right_context: 2,
+        depth: 1,
+        attention: StreamingAttention::Local,
+    };
+    let mut stream = model.stream(config, DecodingConfig::default()).unwrap();
+    for samples in audio.chunks(chunk) {
+        stream.add_audio(samples).unwrap();
+    }
+    stream.finalize().unwrap()
+}
+
+/// Each token's text and start in encoder frames.
+fn tokens(result: &AlignedResult) -> Vec<(String, usize)> {
+    result
+        .iter_tokens()
+        .map(|t| {
+            let frame = t.start() / FRAME_SECS;
+            assert!((frame - frame.round()).abs() < 1e-6, "start {}", t.start());
+            (t.text().to_string(), frame.round() as usize)
+        })
+        .collect()
+}
+
+/// 191 whole hops and 159 samples. The last 159 samples add the 193rd mel
+/// frame, which starts encoder frame 24, so the tail must be decoded for
+/// the last frame to exist.
+const LEN: usize = 191 * HOP + 159;
+
+#[test]
+fn tdt_streaming_matches_offline() {
+    let model = tdt_model();
+    let audio = tone(LEN);
+    let expected = tokens(&offline(&model, &audio));
+    let starts: Vec<usize> = expected.iter().map(|(_, s)| *s).collect();
+    assert_eq!(starts, (0..25).step_by(3).collect::<Vec<_>>());
+    for chunk in [HOP, 1000, 1234, 4000, LEN] {
+        assert_eq!(
+            tokens(&stream(&model, &audio, chunk)),
+            expected,
+            "chunks of {chunk} samples"
+        );
+    }
+}
+
+#[test]
+fn ctc_repeat_across_windows_is_one_token() {
+    let model = ctc_model();
+    let audio = tone(LEN);
+    let expected = tokens(&offline(&model, &audio));
+    assert_eq!(expected, [("a".to_string(), 0)]);
+    for chunk in [HOP, 1234, LEN] {
+        assert_eq!(
+            tokens(&stream(&model, &audio, chunk)),
+            expected,
+            "chunks of {chunk} samples"
+        );
+    }
+}
+
+#[test]
+fn stream_shorter_than_a_hop_is_empty() {
+    // As for a file, less than one hop gives an empty result, and one hop
+    // is decoded.
+    for model in [ctc_model(), tdt_model()] {
+        for len in [0, 1, HOP - 1] {
+            let result = stream(&model, &tone(len), HOP);
+            assert!(result.text().is_empty(), "{len} samples: {result:?}");
+        }
+        assert!(!stream(&model, &tone(HOP), HOP).text().is_empty());
+    }
+}

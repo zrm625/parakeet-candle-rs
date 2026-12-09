@@ -215,28 +215,41 @@ impl Decoder for TdtDecoder {
         state: &DecoderState,
         config: &DecodingConfig,
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
-        match &config.decoding {
-            Decoding::Greedy(_) => self.decode_greedy(features, state),
-            Decoding::Beam(beam) => {
-                let best = self.beam_search(features, state, beam)?;
-                Ok((best.tokens, best.state))
-            }
+        // The previous call's last duration may skip this whole window.
+        let length = features.dim(1)?;
+        let start = state.pending_advance();
+        if start >= length {
+            let state = state.clone().with_pending_advance(start - length);
+            return Ok((Vec::new(), state));
         }
+        let (tokens, step, state) = match &config.decoding {
+            Decoding::Greedy(_) => self.decode_greedy(features, start, state)?,
+            Decoding::Beam(beam) => {
+                let best = self.beam_search(features, start, state, beam)?;
+                (best.tokens, best.step, best.state)
+            }
+        };
+        // Decoding stops on the first step at or past the end. Carry the
+        // frames it advanced past the end into the next call.
+        Ok((tokens, state.with_pending_advance(step - length)))
     }
 }
 
 impl TdtDecoder {
+    /// Decodes from frame `start`, which is inside `feature`. Returns the
+    /// tokens, the first step at or past the end, and the decoder state.
     fn decode_greedy(
         &self,
         feature: &Tensor,
+        start: usize,
         state: &DecoderState,
-    ) -> Result<(Vec<AlignedToken>, DecoderState)> {
+    ) -> Result<(Vec<AlignedToken>, usize, DecoderState)> {
         let length = feature.dim(1)?;
         let tr = self.time_ratio;
         let blank = self.vocabulary.len();
         let vocab_size = blank + 1;
         let mut hypothesis = Vec::new();
-        let mut step = 0usize;
+        let mut step = start;
         let mut new_symbols = 0usize;
         let mut state = state.clone();
 
@@ -282,13 +295,15 @@ impl TdtDecoder {
             );
         }
 
-        Ok((hypothesis, state))
+        Ok((hypothesis, step, state))
     }
 
-    /// Returns the best hypothesis that has consumed every frame.
+    /// Returns the best hypothesis that has consumed every frame, searching
+    /// from frame `start`, which is inside `feature`.
     fn beam_search(
         &self,
         feature: &Tensor,
+        start: usize,
         state: &DecoderState,
         beam: &Beam,
     ) -> Result<Hypothesis> {
@@ -304,7 +319,7 @@ impl TdtDecoder {
         let mut finished = 0usize;
         let mut active = vec![Hypothesis {
             score: 0.0,
-            step: 0,
+            step: start,
             state: state.clone(),
             stuck: 0,
             tokens: Vec::new(),
@@ -475,7 +490,7 @@ impl TdtDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parakeet::decoder::{finishes, test_features};
+    use crate::parakeet::decoder::{decode_frames, finishes, test_features};
     use crate::parakeet::model::Greedy;
     use crate::parakeet::rnnt::{constant_transducer, frame_transducer};
 
@@ -585,6 +600,52 @@ mod tests {
         );
     }
 
+    /// Decodes `frames` split into windows of `splits` frames, carrying the
+    /// state, and returns each token's start frame in utterance time.
+    fn decode_split(decoder: TdtDecoder, splits: &[usize], decoding: Decoding) -> Vec<usize> {
+        let config = DecodingConfig {
+            decoding,
+            ..DecodingConfig::default()
+        };
+        let splits = splits.to_vec();
+        finishes(move || {
+            let mut state = DecoderState::default();
+            let mut offset = 0;
+            let mut starts = Vec::new();
+            for frames in splits {
+                let (tokens, next) =
+                    decode_frames(&decoder, &test_features(frames), &state, &config).unwrap();
+                starts.extend(
+                    tokens
+                        .iter()
+                        .map(|t| offset + (t.start() / 0.08).round() as usize),
+                );
+                state = next;
+                offset += frames;
+            }
+            starts
+        })
+    }
+
+    #[test]
+    fn duration_past_the_window_carries_into_the_next() {
+        // Every step emits "a" with duration 3, so tokens start every third
+        // frame however the frames are split.
+        for decoding in [
+            Decoding::Greedy(Greedy),
+            Decoding::Beam(Beam::new(1).unwrap()),
+        ] {
+            let decoder = || decoder_with_durations(0, 1, 3, vec![0, 3]);
+            let whole = decode_split(decoder(), &[7], decoding.clone());
+            assert_eq!(whole, [0, 3, 6]);
+            // "a" at frame 0 skips to frame 3, one frame into the second
+            // window, and to frame 6 across a window it skips entirely.
+            assert_eq!(decode_split(decoder(), &[2, 5], decoding.clone()), whole);
+            assert_eq!(decode_split(decoder(), &[1, 1, 5], decoding.clone()), whole);
+            assert_eq!(decode_split(decoder(), &[4, 1, 1, 1], decoding), whole);
+        }
+    }
+
     #[test]
     fn greedy_blank_with_zero_duration_advances_one_frame() {
         let tokens = decode(decoder(2, 0, 3), 4, Decoding::Greedy(Greedy));
@@ -648,6 +709,7 @@ mod tests {
         finishes(move || {
             decoder.beam_search(
                 &test_features(1),
+                0,
                 &DecoderState::default(),
                 &Beam::new(2).unwrap(),
             )

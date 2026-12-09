@@ -49,14 +49,24 @@ pub(crate) fn decode_frames(
     decoder.decode(features, state, config)
 }
 
-/// Decoder state for one utterance.
+/// Decoder state for one utterance, carried from one decode call to the
+/// next when an utterance is decoded in pieces.
 ///
-/// The default value is the start of an utterance. After the first emitted
-/// token, transducers carry the prediction network's LSTM state and usually
-/// the last emitted token (see [`DecoderState::forget_last_token`]). CTC is
-/// stateless and always returns the default.
+/// The default value is the start of an utterance. Each decoder reads and
+/// writes only its own part:
+///
+/// - Transducers carry the prediction network's LSTM state and usually the
+///   last emitted token (see [`DecoderState::forget_last_token`]).
+/// - TDT also carries the frames its last step advances past the end of
+///   the decoded window, so the next call starts that many frames in.
+/// - CTC carries the label of the last decoded frame, so a label repeated
+///   across the boundary collapses into one token.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct DecoderState(Option<PredictorContext>);
+pub(crate) struct DecoderState {
+    predictor: Option<PredictorContext>,
+    pending_advance: usize,
+    previous_label: Option<usize>,
+}
 
 #[derive(Debug, Clone)]
 struct PredictorContext {
@@ -73,20 +83,52 @@ impl DecoderState {
     /// preserves this crate's established streaming output, which the
     /// reference parity test pins. parakeet-mlx instead keeps the last token.
     pub(crate) fn forget_last_token(&mut self) {
-        if let Some(ctx) = self.0.as_mut() {
+        if let Some(ctx) = self.predictor.as_mut() {
             ctx.last_token = None;
         }
     }
+
     fn after_emitting(token: usize, lstm: (Tensor, Tensor)) -> Self {
-        Self(Some(PredictorContext {
-            last_token: Some(token),
-            lstm,
-        }))
+        Self {
+            predictor: Some(PredictorContext {
+                last_token: Some(token),
+                lstm,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// TDT: the frames to skip at the start of the next decode call,
+    /// because the last step's duration ran past the end of the previous
+    /// window.
+    pub(crate) fn pending_advance(&self) -> usize {
+        self.pending_advance
+    }
+
+    /// This state with `frames` left to skip at the start of the next call.
+    pub(crate) fn with_pending_advance(self, frames: usize) -> Self {
+        Self {
+            pending_advance: frames,
+            ..self
+        }
+    }
+
+    /// CTC: the label of the last decoded frame, blank included.
+    pub(crate) fn previous_label(&self) -> Option<usize> {
+        self.previous_label
+    }
+
+    /// The CTC state after a frame labelled `label`.
+    pub(crate) fn after_label(label: usize) -> Self {
+        Self {
+            previous_label: Some(label),
+            ..Self::default()
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn last_token(&self) -> Option<usize> {
-        self.0.as_ref().and_then(|c| c.last_token)
+        self.predictor.as_ref().and_then(|c| c.last_token)
     }
 }
 
@@ -115,7 +157,7 @@ impl Transducer {
     /// Runs the prediction network from `state` and joins it with
     /// `enc_frame` (shape `(1, 1, D)`).
     pub(crate) fn step(&self, state: &DecoderState, enc_frame: &Tensor) -> Result<TransducerStep> {
-        let (decoder_out, lstm) = match &state.0 {
+        let (decoder_out, lstm) = match &state.predictor {
             None => self.predictor.forward(None, None)?,
             Some(ctx) => match ctx.last_token {
                 Some(tok) => {
@@ -231,11 +273,11 @@ mod tests {
         let mut state = DecoderState::after_emitting(7, lstm);
         state.forget_last_token();
         assert_eq!(state.last_token(), None);
-        assert!(state.0.is_some(), "LSTM state must survive");
+        assert!(state.predictor.is_some(), "LSTM state must survive");
 
         let mut start = DecoderState::default();
         start.forget_last_token();
-        assert!(start.0.is_none());
+        assert!(start.predictor.is_none());
     }
 
     #[test]

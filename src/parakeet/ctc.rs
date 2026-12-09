@@ -79,11 +79,12 @@ impl Decoder for CtcDecoder {
         &self.vocabulary
     }
 
-    /// Always greedy and stateless; `config` and `state` are ignored.
+    /// Always greedy; `config` is ignored. `state` carries the label of the
+    /// previous call's last frame, so a repeat across calls collapses.
     fn decode(
         &self,
         features: &Tensor,
-        _state: &DecoderState,
+        state: &DecoderState,
         _config: &DecodingConfig,
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
         let logits = self.head.forward(features)?;
@@ -93,7 +94,7 @@ impl Decoder for CtcDecoder {
         let vocab_size = blank + 1;
 
         let best_tokens = logits.argmax(D::Minus1)?.squeeze(0)?.to_vec1::<u32>()?;
-        let hypothesis = token_spans(&best_tokens, blank)
+        let hypothesis = token_spans(&best_tokens, blank, state.previous_label())
             .into_iter()
             .map(|(id, start, end)| {
                 let span_probs = probs.narrow(1, start, end - start)?;
@@ -107,7 +108,9 @@ impl Decoder for CtcDecoder {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok((hypothesis, DecoderState::default()))
+        // `decode_frames` never passes an empty window.
+        let last = best_tokens.last().map_or(blank, |&label| label as usize);
+        Ok((hypothesis, DecoderState::after_label(last)))
     }
 }
 
@@ -116,11 +119,20 @@ impl Decoder for CtcDecoder {
 /// Adjacent equal labels collapse into one token, and a blank between two
 /// equal labels separates them. A token's span runs until the next token
 /// starts; the last one ends after its last non-blank frame.
-fn token_spans(labels: &[u32], blank: usize) -> Vec<(usize, usize, usize)> {
+///
+/// `previous` is the label of the frame before `labels[0]`, from the
+/// previous decode call, or `None` at the start of an utterance. A leading
+/// run of that label continues the previous call's token, so it emits
+/// nothing.
+fn token_spans(
+    labels: &[u32],
+    blank: usize,
+    previous: Option<usize>,
+) -> Vec<(usize, usize, usize)> {
     let mut spans = Vec::new();
     // The token being built and the frame where it started.
     let mut current: Option<(usize, usize)> = None;
-    let mut previous: Option<usize> = None;
+    let mut previous = previous;
     for (t, &label) in labels.iter().enumerate() {
         let label = label as usize;
         let repeat = previous == Some(label);
@@ -151,21 +163,34 @@ mod tests {
 
     #[test]
     fn adjacent_repeats_collapse() {
-        assert_eq!(token_spans(&[1, 1, 2, 2, B], 9), vec![(1, 0, 2), (2, 2, 4)]);
+        assert_eq!(
+            token_spans(&[1, 1, 2, 2, B], 9, None),
+            vec![(1, 0, 2), (2, 2, 4)]
+        );
     }
 
     #[test]
     fn blank_separates_repeated_labels() {
-        assert_eq!(token_spans(&[1, B, 1], 9), vec![(1, 0, 2), (1, 2, 3)]);
+        assert_eq!(token_spans(&[1, B, 1], 9, None), vec![(1, 0, 2), (1, 2, 3)]);
     }
 
     #[test]
     fn spans_skip_leading_blanks_and_trim_trailing_ones() {
         assert_eq!(
-            token_spans(&[B, 3, B, B, 4, B, B], 9),
+            token_spans(&[B, 3, B, B, 4, B, B], 9, None),
             vec![(3, 1, 4), (4, 4, 5)]
         );
-        assert!(token_spans(&[B, B], 9).is_empty());
-        assert!(token_spans(&[], 9).is_empty());
+        assert!(token_spans(&[B, B], 9, None).is_empty());
+        assert!(token_spans(&[], 9, None).is_empty());
+    }
+
+    #[test]
+    fn repeat_across_calls_collapses() {
+        // Labels [1, 1] split across two calls give one token, as unsplit.
+        assert_eq!(token_spans(&[1], 9, None), vec![(1, 0, 1)]);
+        assert!(token_spans(&[1], 9, Some(1)).is_empty());
+        assert_eq!(token_spans(&[1, 2], 9, Some(1)), vec![(2, 1, 2)]);
+        // A blank at the end of the previous call separates them.
+        assert_eq!(token_spans(&[1], 9, Some(9)), vec![(1, 0, 1)]);
     }
 }
