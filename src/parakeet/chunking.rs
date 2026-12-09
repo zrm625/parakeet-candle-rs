@@ -172,29 +172,23 @@ impl ChunkMerger {
     /// or after `boundary`: every token from the new window, and the pending
     /// tokens it chose. The reported tokens stay as they were, even where
     /// the merge would have dropped or replaced them.
-    fn push(&mut self, offset: usize, mut window: AlignedResult) {
+    fn push(&mut self, offset: usize, window: AlignedResult) {
         let offset_secs = self.secs(offset);
         debug_assert!(
             offset_secs >= self.boundary,
             "window starts before the boundary"
         );
-        for sentence in window.sentences.iter_mut() {
-            for token in sentence.tokens.iter_mut() {
-                token.start += offset_secs;
-                token.end = token.start + token.duration;
-            }
+        let mut tokens = window.tokens();
+        for token in &mut tokens {
+            token.shift(offset_secs);
         }
         let context: Vec<AlignedToken> =
             self.reported.iter().chain(&self.pending).cloned().collect();
         let boundary = self.boundary;
-        self.pending = merge_overlapping(
-            &context,
-            &window.tokens(),
-            self.window.chunking.overlap_secs,
-        )
-        .into_iter()
-        .filter(|t| t.start >= boundary)
-        .collect();
+        self.pending = merge_overlapping(&context, &tokens, self.window.chunking.overlap_secs)
+            .into_iter()
+            .filter(|t| t.start() >= boundary)
+            .collect();
     }
 
     /// Reports the pending tokens that start before the next window, which
@@ -203,7 +197,7 @@ impl ChunkMerger {
         let boundary = self.secs(next_offset);
         let (stable, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|t| t.start < boundary);
+            .partition(|t| t.start() < boundary);
         self.pending = pending;
         self.boundary = boundary;
         self.report(stable)
@@ -223,7 +217,7 @@ impl ChunkMerger {
     ///
     /// [`AlignedSentence`]: crate::parakeet::alignment::AlignedSentence
     fn report(&mut self, mut tokens: Vec<AlignedToken>) -> &[AlignedToken] {
-        tokens.sort_by(|a, b| a.start.total_cmp(&b.start));
+        tokens.sort_by(|a, b| a.start().total_cmp(&b.start()));
         let start = self.reported.len();
         self.reported.append(&mut tokens);
         &self.reported[start..]
@@ -366,14 +360,15 @@ mod tests {
                 AlignedToken::new(id, format!(" t{id}"), i as f64 / SR as f64, 0.5, 1.0)
             })
             .collect();
+        Ok(one_sentence(tokens))
+    }
+
+    /// A result with `tokens` as its only sentence, or no sentences.
+    fn one_sentence(tokens: Vec<AlignedToken>) -> AlignedResult {
         if tokens.is_empty() {
-            return Ok(AlignedResult::new(String::new(), Vec::new()));
+            return AlignedResult::new(Vec::new());
         }
-        let text = tokens.iter().map(|t| t.text.clone()).collect::<String>();
-        Ok(AlignedResult::new(
-            text.clone(),
-            vec![AlignedSentence::new(text, tokens)],
-        ))
+        AlignedResult::new(vec![AlignedSentence::new(tokens)])
     }
 
     fn ramp(n: usize) -> Vec<f32> {
@@ -423,7 +418,7 @@ mod tests {
     }
 
     fn ids(result: &AlignedResult) -> Vec<usize> {
-        result.iter_tokens().map(|t| t.id).collect()
+        result.iter_tokens().map(|t| t.id()).collect()
     }
 
     #[test]
@@ -559,13 +554,21 @@ mod tests {
                 c,
                 |s| {
                     windows.push(s[0] as usize);
-                    let mut r = fake_generate(s)?;
+                    let r = fake_generate(s)?;
                     if s.len() < 3 * SR {
-                        for sentence in r.sentences.iter_mut() {
-                            for t in sentence.tokens.iter_mut() {
-                                t.id = 99;
-                            }
-                        }
+                        return Ok(one_sentence(
+                            r.iter_tokens()
+                                .map(|t| {
+                                    AlignedToken::new(
+                                        99,
+                                        t.text().to_string(),
+                                        t.start(),
+                                        t.duration(),
+                                        t.confidence(),
+                                    )
+                                })
+                                .collect(),
+                        ));
                     }
                     Ok(r)
                 },
@@ -597,7 +600,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(result.sentences.is_empty());
+            assert!(result.sentences().is_empty());
             assert_eq!(finals, 1);
         }
         let mut source = VecSource {
@@ -631,7 +634,7 @@ mod tests {
             Chunking::new(3.0, 1.0).unwrap(),
             fake_generate,
             |p| {
-                seen.extend(p.new_tokens.iter().map(|t| t.id));
+                seen.extend(p.new_tokens.iter().map(|t| t.id()));
                 done_calls += usize::from(p.done);
                 Ok(())
             },
@@ -661,9 +664,22 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    /// The result for window `samples` from `windows`: the window starting
+    /// at second `k` returns `windows[k / 2]`, as `(id, start, end)` with
+    /// times relative to the window.
+    fn scripted(windows: &[Vec<(usize, f64, f64)>], samples: &[f32]) -> AlignedResult {
+        one_sentence(
+            windows[samples[0] as usize / (2 * SR)]
+                .iter()
+                .map(|&(id, start, end)| {
+                    AlignedToken::new(id, format!(" t{id}"), start, end - start, 1.0)
+                })
+                .collect(),
+        )
+    }
+
     /// Runs `transcribe_source` over `secs` seconds with 3 s windows and a
-    /// 1 s overlap, where the window starting at second `k` returns
-    /// `windows[k / 2]`, with start times relative to the window. Returns
+    /// 1 s overlap, where each window returns [`scripted`] tokens. Returns
     /// the joined progressive tokens and the result's tokens, as ids.
     fn run_scripted(secs: usize, windows: &[Vec<(usize, f64, f64)>]) -> (Vec<usize>, Vec<usize>) {
         let mut source = VecSource {
@@ -674,20 +690,9 @@ mod tests {
         let result = run_source(
             &mut source,
             Chunking::new(3.0, 1.0).unwrap(),
-            |s| {
-                let tokens: Vec<AlignedToken> = windows[s[0] as usize / (2 * SR)]
-                    .iter()
-                    .map(|&(id, start, end)| {
-                        AlignedToken::new(id, format!(" t{id}"), start, end - start, 1.0)
-                    })
-                    .collect();
-                Ok(AlignedResult::new(
-                    String::new(),
-                    vec![AlignedSentence::new(String::new(), tokens)],
-                ))
-            },
+            |s| Ok(scripted(windows, s)),
             |p| {
-                seen.extend(p.new_tokens.iter().map(|t| t.id));
+                seen.extend(p.new_tokens.iter().map(|t| t.id()));
                 Ok(())
             },
         )
@@ -729,6 +734,23 @@ mod tests {
     }
 
     #[test]
+    fn slice_text_matches_token_order_when_merge_reorders_tokens() {
+        // Same windows as below: the merge returns 1 (2.32 s) before
+        // 9 (2.08 s). The sentence sorts its tokens, and its text must
+        // follow that order.
+        let windows = [
+            vec![(1, 2.32, 2.4), (5, 2.8, 2.9)],
+            vec![(1, 0.0, 0.05), (9, 0.08, 0.1)],
+        ];
+        let result = run_slice(&ramp(5 * SR), Chunking::new(3.0, 1.0).unwrap(), |s| {
+            Ok(scripted(&windows, s))
+        })
+        .unwrap();
+        assert_eq!(ids(&result), vec![9, 1]);
+        assert_eq!(result.text(), "t9 t1");
+    }
+
+    #[test]
     fn progress_matches_result_when_merge_reorders_tokens() {
         // The merge keeps 1 from window [0,3) at 2.32 s, then continues with
         // 9 from window [2,5) at 2.08 s, out of time order. The result's
@@ -750,10 +772,10 @@ mod tests {
         let mut merger = ChunkMerger::new(window);
         merger.push(0, fake_generate(&ramp(3 * SR)).unwrap());
         // Window [0,3) with overlap 1 s: tokens at 0 s and 1 s are final.
-        let stable: Vec<usize> = merger.take_stable(2 * SR).iter().map(|t| t.id).collect();
+        let stable: Vec<usize> = merger.take_stable(2 * SR).iter().map(|t| t.id()).collect();
         assert_eq!(stable, vec![0, 1]);
         assert!(merger.take_stable(2 * SR).is_empty());
-        let rest: Vec<usize> = merger.take_rest().iter().map(|t| t.id).collect();
+        let rest: Vec<usize> = merger.take_rest().iter().map(|t| t.id()).collect();
         assert_eq!(rest, vec![2]);
     }
 }

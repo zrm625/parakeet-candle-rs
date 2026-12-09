@@ -1,45 +1,105 @@
-use std::cmp::Ordering;
-
+/// One decoded token with its timing in seconds.
+///
+/// `end` is always `start + duration`. The fields are private so that the
+/// two can't drift apart.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AlignedToken {
-    pub id: usize,
-    pub text: String,
-    pub start: f64,
-    pub duration: f64,
-    pub confidence: f64,
-    pub end: f64,
+    id: usize,
+    text: String,
+    start: f64,
+    duration: f64,
+    confidence: f64,
+    end: f64,
 }
 
 impl AlignedToken {
-    pub(crate) fn new(id: usize, text: String, start: f64, duration: f64, confidence: f64) -> Self {
-        let end = start + duration;
+    /// Creates a token that starts at `start` seconds and lasts `duration`
+    /// seconds.
+    #[must_use]
+    pub fn new(id: usize, text: String, start: f64, duration: f64, confidence: f64) -> Self {
         Self {
             id,
             text,
             start,
             duration,
             confidence,
-            end,
+            end: start + duration,
         }
+    }
+
+    /// Vocabulary id.
+    #[must_use]
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Decoded text. A leading space starts a new word.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Start time in seconds.
+    #[must_use]
+    pub fn start(&self) -> f64 {
+        self.start
+    }
+
+    /// Duration in seconds.
+    #[must_use]
+    pub fn duration(&self) -> f64 {
+        self.duration
+    }
+
+    /// End time in seconds, `start + duration`.
+    #[must_use]
+    pub fn end(&self) -> f64 {
+        self.end
+    }
+
+    /// Decoder confidence in `[0, 1]`.
+    #[must_use]
+    pub fn confidence(&self) -> f64 {
+        self.confidence
+    }
+
+    /// Moves the token `secs` seconds later, keeping its duration.
+    pub(crate) fn shift(&mut self, secs: f64) {
+        self.start += secs;
+        self.end = self.start + self.duration;
     }
 }
 
+/// Consecutive tokens grouped into one sentence; see [`SentenceConfig`].
+///
+/// Every field is derived from the tokens, which are sorted by start time:
+/// `text` joins their text in that order, `start` is the earliest token start,
+/// `end` is the latest token end, and `confidence` is the geometric mean of
+/// their confidences. A sentence without tokens has empty text, spans
+/// `0.0..0.0` and has confidence 1.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AlignedSentence {
-    pub text: String,
-    pub tokens: Vec<AlignedToken>,
-    pub start: f64,
-    pub end: f64,
-    pub duration: f64,
-    pub confidence: f64,
+    text: String,
+    tokens: Vec<AlignedToken>,
+    start: f64,
+    end: f64,
+    duration: f64,
+    confidence: f64,
 }
 
 impl AlignedSentence {
-    pub(crate) fn new(text: String, mut tokens: Vec<AlignedToken>) -> Self {
-        tokens.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(Ordering::Equal));
-        let start = tokens.first().map(|t| t.start).unwrap_or(0.0);
-        let end = tokens.last().map(|t| t.end).unwrap_or(0.0);
-        let duration = end - start;
+    pub(crate) fn new(mut tokens: Vec<AlignedToken>) -> Self {
+        tokens.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let text = tokens.iter().map(|t| t.text.as_str()).collect();
+        let (start, end) = if tokens.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let end = tokens
+                .iter()
+                .map(|t| t.end)
+                .fold(f64::NEG_INFINITY, f64::max);
+            (tokens[0].start, end)
+        };
         let confidence = if tokens.is_empty() {
             1.0
         } else {
@@ -54,24 +114,81 @@ impl AlignedSentence {
             tokens,
             start,
             end,
-            duration,
+            duration: end - start,
             confidence,
         }
     }
+
+    /// The tokens' text joined in start order.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Tokens sorted by start time.
+    #[must_use]
+    pub fn tokens(&self) -> &[AlignedToken] {
+        &self.tokens
+    }
+
+    /// Earliest token start in seconds.
+    #[must_use]
+    pub fn start(&self) -> f64 {
+        self.start
+    }
+
+    /// Latest token end in seconds. A token that starts earlier can end
+    /// later than the last one.
+    #[must_use]
+    pub fn end(&self) -> f64 {
+        self.end
+    }
+
+    /// `end - start` in seconds.
+    #[must_use]
+    pub fn duration(&self) -> f64 {
+        self.duration
+    }
+
+    /// Geometric mean of the token confidences.
+    #[must_use]
+    pub fn confidence(&self) -> f64 {
+        self.confidence
+    }
 }
 
+/// A transcription: sentences in order, and their joined text.
+///
+/// `text` is the sentences' text joined in order, with leading and trailing
+/// whitespace trimmed.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AlignedResult {
-    pub text: String,
-    pub sentences: Vec<AlignedSentence>,
+    text: String,
+    sentences: Vec<AlignedSentence>,
 }
 
 impl AlignedResult {
-    pub(crate) fn new(text: String, sentences: Vec<AlignedSentence>) -> Self {
+    pub(crate) fn new(sentences: Vec<AlignedSentence>) -> Self {
+        let text = sentences
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<String>();
         Self {
             text: text.trim().to_string(),
             sentences,
         }
+    }
+
+    /// The sentences' text joined in order and trimmed.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Sentences in order.
+    #[must_use]
+    pub fn sentences(&self) -> &[AlignedSentence] {
+        &self.sentences
     }
 
     pub fn tokens(&self) -> Vec<AlignedToken> {
@@ -95,7 +212,9 @@ pub struct SentenceConfig {
     pub max_duration: Option<f64>,
 }
 
-/// Groups tokens into sentences.
+/// Groups tokens into sentences, splitting in input order. Each sentence then
+/// sorts its own tokens by start time and builds its text from them; see
+/// [`AlignedSentence`].
 ///
 /// A sentence ends after a token containing `!` or `?` (ASCII or full-width)
 /// or `。`, or a `.` followed by a new word or the end of input. It also ends
@@ -163,15 +282,12 @@ pub fn tokens_to_sentences(
         };
 
         if is_punctuation || is_word_limit || is_long_silence || is_over_duration {
-            let sentence_text = current_tokens.iter().map(|t| t.text.clone()).collect();
-            sentences.push(AlignedSentence::new(sentence_text, current_tokens));
-            current_tokens = Vec::new();
+            sentences.push(AlignedSentence::new(std::mem::take(&mut current_tokens)));
         }
     }
 
     if !current_tokens.is_empty() {
-        let sentence_text = current_tokens.iter().map(|t| t.text.clone()).collect();
-        sentences.push(AlignedSentence::new(sentence_text, current_tokens));
+        sentences.push(AlignedSentence::new(current_tokens));
     }
 
     sentences
@@ -180,23 +296,24 @@ pub fn tokens_to_sentences(
 /// Builds an [`AlignedResult`] whose text is the sentences' text joined in order.
 #[must_use]
 pub fn sentences_to_result(sentences: &[AlignedSentence]) -> AlignedResult {
-    let text = sentences.iter().map(|s| s.text.clone()).collect::<String>();
-    AlignedResult::new(text, sentences.to_vec())
+    AlignedResult::new(sentences.to_vec())
 }
 
 /// Merges the tokens of two overlapping audio chunks, `a` followed by `b`.
 ///
-/// Both slices must be in chronological order and use the same time origin,
-/// so shift chunk-relative timestamps by the chunk's offset first.
-/// `overlap_duration` is the chunk overlap in seconds. Tokens match when they
-/// have the same id and their start times differ by less than half of it.
+/// Both slices must use the same time origin, so shift chunk-relative
+/// timestamps by the chunk's offset first. Each slice is matched in its own
+/// order, and neither needs to be sorted by time. `overlap_duration` is the
+/// chunk overlap in seconds. Tokens match when they have the same id and
+/// their start times differ by less than half of it.
 ///
 /// Keeps `a` up to the longest contiguous run of matching tokens in the
 /// overlap, then continues with `b`. If that run covers fewer than half of
-/// `a`'s overlap tokens, uses the longest common subsequence instead. If the
-/// chunks do not overlap, or either overlap region has fewer than two
-/// tokens, splits at the midpoint between the end of `a` and the start of
-/// `b`.
+/// `a`'s overlap tokens, uses the longest common subsequence instead. If
+/// every token in `a` ends by the earliest start in `b`, concatenates them.
+/// If either overlap region has fewer than two tokens, or no tokens match,
+/// splits at the midpoint between the latest end in `a` and the earliest
+/// start in `b`.
 #[must_use]
 pub(crate) fn merge_overlapping(
     a: &[AlignedToken],
@@ -207,109 +324,122 @@ pub(crate) fn merge_overlapping(
         .unwrap_or_else(|| merge_longest_common_subsequence(a, b, overlap_duration))
 }
 
+/// How two chunks overlap in time.
+enum Overlap {
+    /// The chunks can't be matched token by token, and this is their merge.
+    Merged(Vec<AlignedToken>),
+    /// Indices into `a` and `b` of the tokens in the overlap, in slice order.
+    /// Each side has at least two. `midpoint` is halfway between the latest
+    /// end in `a` and the earliest start in `b`.
+    Region {
+        a: Vec<usize>,
+        b: Vec<usize>,
+        midpoint: f64,
+    },
+}
+
+/// Finds the tokens of `a` and `b` that lie in their overlap.
+///
+/// The overlap starts `overlap_duration` before the earliest start in `b` and
+/// ends `overlap_duration` after the latest end in `a`.
+fn find_overlap(a: &[AlignedToken], b: &[AlignedToken], overlap_duration: f64) -> Overlap {
+    if a.is_empty() || b.is_empty() {
+        return Overlap::Merged(a.iter().chain(b).cloned().collect());
+    }
+    let a_end = a.iter().map(|t| t.end).fold(f64::NEG_INFINITY, f64::max);
+    let b_start = b.iter().map(|t| t.start).fold(f64::INFINITY, f64::min);
+    if a_end <= b_start {
+        return Overlap::Merged(a.iter().chain(b).cloned().collect());
+    }
+
+    let overlap_a: Vec<usize> = (0..a.len())
+        .filter(|&i| a[i].end > b_start - overlap_duration)
+        .collect();
+    let overlap_b: Vec<usize> = (0..b.len())
+        .filter(|&j| b[j].start < a_end + overlap_duration)
+        .collect();
+    let midpoint = (a_end + b_start) / 2.0;
+    if overlap_a.len() < 2 || overlap_b.len() < 2 {
+        return Overlap::Merged(split_at(a, b, midpoint));
+    }
+    Overlap::Region {
+        a: overlap_a,
+        b: overlap_b,
+        midpoint,
+    }
+}
+
+/// Keeps the tokens of `a` that end by `cutoff` and those of `b` that start
+/// at or after it.
+fn split_at(a: &[AlignedToken], b: &[AlignedToken], cutoff: f64) -> Vec<AlignedToken> {
+    a.iter()
+        .filter(|t| t.end <= cutoff)
+        .chain(b.iter().filter(|t| t.start >= cutoff))
+        .cloned()
+        .collect()
+}
+
+fn tokens_match(x: &AlignedToken, y: &AlignedToken, overlap_duration: f64) -> bool {
+    x.id == y.id && (x.start - y.start).abs() < overlap_duration / 2.0
+}
+
+/// Joins `a` and `b` at `pairs`, matching indices into `a` and `b` that
+/// increase on both sides.
+///
+/// Keeps `a` before the first pair and `b` after the last. Between two pairs
+/// it keeps whichever side has more tokens, preferring `a` on a tie.
+fn splice(a: &[AlignedToken], b: &[AlignedToken], pairs: &[(usize, usize)]) -> Vec<AlignedToken> {
+    let (Some(&(first_a, _)), Some(&(_, last_b))) = (pairs.first(), pairs.last()) else {
+        unreachable!("splice needs at least one matching pair");
+    };
+    let mut result = a[..first_a].to_vec();
+    for (k, &(idx_a, idx_b)) in pairs.iter().enumerate() {
+        result.push(a[idx_a].clone());
+        if let Some(&(next_a, next_b)) = pairs.get(k + 1) {
+            let gap_a = &a[idx_a + 1..next_a];
+            let gap_b = &b[idx_b + 1..next_b];
+            result.extend_from_slice(if gap_b.len() > gap_a.len() {
+                gap_b
+            } else {
+                gap_a
+            });
+        }
+    }
+    result.extend_from_slice(&b[last_b + 1..]);
+    result
+}
+
 /// Returns `None` when the longest contiguous run is too short to trust.
 fn merge_longest_contiguous(
     a: &[AlignedToken],
     b: &[AlignedToken],
     overlap_duration: f64,
 ) -> Option<Vec<AlignedToken>> {
-    if a.is_empty() {
-        return Some(b.to_vec());
-    }
-    if b.is_empty() {
-        return Some(a.to_vec());
-    }
+    let (overlap_a, overlap_b) = match find_overlap(a, b, overlap_duration) {
+        Overlap::Merged(merged) => return Some(merged),
+        Overlap::Region { a, b, .. } => (a, b),
+    };
+    let matches =
+        |i: usize, j: usize| tokens_match(&a[overlap_a[i]], &b[overlap_b[j]], overlap_duration);
 
-    let a_end_time = a.last().unwrap().end;
-    let b_start_time = b.first().unwrap().start;
-
-    if a_end_time <= b_start_time {
-        let mut out = a.to_vec();
-        out.extend_from_slice(b);
-        return Some(out);
-    }
-
-    let overlap_a: Vec<_> = a
-        .iter()
-        .filter(|t| t.end > b_start_time - overlap_duration)
-        .cloned()
-        .collect();
-    let overlap_b: Vec<_> = b
-        .iter()
-        .filter(|t| t.start < a_end_time + overlap_duration)
-        .cloned()
-        .collect();
-
-    let enough_pairs = overlap_a.len() / 2;
-
-    if overlap_a.len() < 2 || overlap_b.len() < 2 {
-        let cutoff_time = (a_end_time + b_start_time) / 2.0;
-        let mut out: Vec<AlignedToken> =
-            a.iter().filter(|t| t.end <= cutoff_time).cloned().collect();
-        out.extend(b.iter().filter(|t| t.start >= cutoff_time).cloned());
-        return Some(out);
-    }
-
-    let mut best_contiguous: Vec<(usize, usize)> = Vec::new();
+    let mut best: Vec<(usize, usize)> = Vec::new();
     for i in 0..overlap_a.len() {
         for j in 0..overlap_b.len() {
-            if overlap_a[i].id == overlap_b[j].id
-                && (overlap_a[i].start - overlap_b[j].start).abs() < overlap_duration / 2.0
-            {
-                let mut current: Vec<(usize, usize)> = Vec::new();
-                let mut k = i;
-                let mut l = j;
-                while k < overlap_a.len()
-                    && l < overlap_b.len()
-                    && overlap_a[k].id == overlap_b[l].id
-                    && (overlap_a[k].start - overlap_b[l].start).abs() < overlap_duration / 2.0
-                {
-                    current.push((k, l));
-                    k += 1;
-                    l += 1;
-                }
-                if current.len() > best_contiguous.len() {
-                    best_contiguous = current;
-                }
+            let run: Vec<(usize, usize)> = (i..overlap_a.len())
+                .zip(j..overlap_b.len())
+                .take_while(|&(k, l)| matches(k, l))
+                .map(|(k, l)| (overlap_a[k], overlap_b[l]))
+                .collect();
+            if run.len() > best.len() {
+                best = run;
             }
         }
     }
 
-    if best_contiguous.len() < enough_pairs {
+    if best.is_empty() || best.len() < overlap_a.len() / 2 {
         return None;
     }
-
-    let a_start_idx = a.len() - overlap_a.len();
-    let lcs_indices_a: Vec<usize> = best_contiguous
-        .iter()
-        .map(|(i, _)| a_start_idx + i)
-        .collect();
-    let lcs_indices_b: Vec<usize> = best_contiguous.iter().map(|(_, j)| *j).collect();
-
-    let mut result = Vec::new();
-    result.extend_from_slice(&a[..lcs_indices_a[0]]);
-
-    for i in 0..best_contiguous.len() {
-        let idx_a = lcs_indices_a[i];
-        let idx_b = lcs_indices_b[i];
-
-        result.push(a[idx_a].clone());
-
-        if i < best_contiguous.len() - 1 {
-            let next_idx_a = lcs_indices_a[i + 1];
-            let next_idx_b = lcs_indices_b[i + 1];
-            let gap_tokens_a = &a[idx_a + 1..next_idx_a];
-            let gap_tokens_b = &b[idx_b + 1..next_idx_b];
-            if gap_tokens_b.len() > gap_tokens_a.len() {
-                result.extend_from_slice(gap_tokens_b);
-            } else {
-                result.extend_from_slice(gap_tokens_a);
-            }
-        }
-    }
-
-    result.extend_from_slice(&b[lcs_indices_b.last().unwrap() + 1..]);
-    Some(result)
+    Some(splice(a, b, &best))
 }
 
 fn merge_longest_common_subsequence(
@@ -317,62 +447,30 @@ fn merge_longest_common_subsequence(
     b: &[AlignedToken],
     overlap_duration: f64,
 ) -> Vec<AlignedToken> {
-    if a.is_empty() {
-        return b.to_vec();
-    }
-    if b.is_empty() {
-        return a.to_vec();
-    }
-
-    let a_end_time = a.last().unwrap().end;
-    let b_start_time = b.first().unwrap().start;
-
-    if a_end_time <= b_start_time {
-        let mut out = a.to_vec();
-        out.extend_from_slice(b);
-        return out;
-    }
-
-    let overlap_a: Vec<_> = a
-        .iter()
-        .filter(|t| t.end > b_start_time - overlap_duration)
-        .cloned()
-        .collect();
-    let overlap_b: Vec<_> = b
-        .iter()
-        .filter(|t| t.start < a_end_time + overlap_duration)
-        .cloned()
-        .collect();
-
-    if overlap_a.len() < 2 || overlap_b.len() < 2 {
-        let cutoff_time = (a_end_time + b_start_time) / 2.0;
-        let mut out: Vec<AlignedToken> =
-            a.iter().filter(|t| t.end <= cutoff_time).cloned().collect();
-        out.extend(b.iter().filter(|t| t.start >= cutoff_time).cloned());
-        return out;
-    }
+    let (overlap_a, overlap_b, midpoint) = match find_overlap(a, b, overlap_duration) {
+        Overlap::Merged(merged) => return merged,
+        Overlap::Region { a, b, midpoint } => (a, b, midpoint),
+    };
+    let matches =
+        |i: usize, j: usize| tokens_match(&a[overlap_a[i]], &b[overlap_b[j]], overlap_duration);
 
     let mut dp = vec![vec![0usize; overlap_b.len() + 1]; overlap_a.len() + 1];
     for i in 1..=overlap_a.len() {
         for j in 1..=overlap_b.len() {
-            if overlap_a[i - 1].id == overlap_b[j - 1].id
-                && (overlap_a[i - 1].start - overlap_b[j - 1].start).abs() < overlap_duration / 2.0
-            {
-                dp[i][j] = dp[i - 1][j - 1] + 1;
+            dp[i][j] = if matches(i - 1, j - 1) {
+                dp[i - 1][j - 1] + 1
             } else {
-                dp[i][j] = dp[i - 1][j].max(dp[i][j - 1]);
-            }
+                dp[i - 1][j].max(dp[i][j - 1])
+            };
         }
     }
 
-    let mut lcs_pairs = Vec::new();
+    let mut pairs = Vec::new();
     let mut i = overlap_a.len();
     let mut j = overlap_b.len();
     while i > 0 && j > 0 {
-        if overlap_a[i - 1].id == overlap_b[j - 1].id
-            && (overlap_a[i - 1].start - overlap_b[j - 1].start).abs() < overlap_duration / 2.0
-        {
-            lcs_pairs.push((i - 1, j - 1));
+        if matches(i - 1, j - 1) {
+            pairs.push((overlap_a[i - 1], overlap_b[j - 1]));
             i -= 1;
             j -= 1;
         } else if dp[i - 1][j] > dp[i][j - 1] {
@@ -381,42 +479,12 @@ fn merge_longest_common_subsequence(
             j -= 1;
         }
     }
-    lcs_pairs.reverse();
+    pairs.reverse();
 
-    if lcs_pairs.is_empty() {
-        let cutoff_time = (a_end_time + b_start_time) / 2.0;
-        let mut out: Vec<AlignedToken> =
-            a.iter().filter(|t| t.end <= cutoff_time).cloned().collect();
-        out.extend(b.iter().filter(|t| t.start >= cutoff_time).cloned());
-        return out;
+    if pairs.is_empty() {
+        return split_at(a, b, midpoint);
     }
-
-    let a_start_idx = a.len() - overlap_a.len();
-    let lcs_indices_a: Vec<usize> = lcs_pairs.iter().map(|(i, _)| a_start_idx + i).collect();
-    let lcs_indices_b: Vec<usize> = lcs_pairs.iter().map(|(_, j)| *j).collect();
-
-    let mut result = Vec::new();
-    result.extend_from_slice(&a[..lcs_indices_a[0]]);
-    for i in 0..lcs_pairs.len() {
-        let idx_a = lcs_indices_a[i];
-        let idx_b = lcs_indices_b[i];
-        result.push(a[idx_a].clone());
-
-        if i < lcs_pairs.len() - 1 {
-            let next_idx_a = lcs_indices_a[i + 1];
-            let next_idx_b = lcs_indices_b[i + 1];
-            let gap_tokens_a = &a[idx_a + 1..next_idx_a];
-            let gap_tokens_b = &b[idx_b + 1..next_idx_b];
-            if gap_tokens_b.len() > gap_tokens_a.len() {
-                result.extend_from_slice(gap_tokens_b);
-            } else {
-                result.extend_from_slice(gap_tokens_a);
-            }
-        }
-    }
-
-    result.extend_from_slice(&b[lcs_indices_b.last().unwrap() + 1..]);
-    result
+    splice(a, b, &pairs)
 }
 
 #[cfg(test)]
@@ -436,15 +504,45 @@ mod tests {
     #[test]
     fn aligned_sentence_computes_span() {
         let tokens = vec![tok(0, " hello", 0.0, 0.5), tok(1, " world", 0.6, 0.4)];
-        let sentence = AlignedSentence::new("hello world".to_string(), tokens);
+        let sentence = AlignedSentence::new(tokens);
         assert!((sentence.start - 0.0).abs() < 1e-10);
         assert!((sentence.end - 1.0).abs() < 1e-10);
         assert!((sentence.duration - 1.0).abs() < 1e-10);
     }
 
     #[test]
+    fn shift_moves_start_and_end() {
+        let mut t = tok(0, " hi", 1.0, 0.5);
+        t.shift(2.0);
+        assert_eq!((t.start(), t.duration(), t.end()), (3.0, 0.5, 3.5));
+    }
+
+    #[test]
+    fn sentence_end_is_latest_token_end() {
+        // The token that starts last is not the one that ends last.
+        let sentence = AlignedSentence::new(vec![tok(0, " a", 0.0, 3.0), tok(1, " b", 1.0, 0.1)]);
+        assert_eq!((sentence.start(), sentence.end()), (0.0, 3.0));
+        assert_eq!(sentence.duration(), 3.0);
+    }
+
+    #[test]
+    fn sentence_text_follows_token_order() {
+        // A merge can hand over tokens out of time order.
+        let tokens = vec![tok(1, " world", 1.0, 0.5), tok(0, " hello", 0.0, 0.5)];
+        let sentences = tokens_to_sentences(&tokens, &SentenceConfig::default());
+        assert_eq!(sentences.len(), 1);
+        assert_eq!(sentences[0].text(), " hello world");
+        let ids: Vec<usize> = sentences[0].tokens().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![0, 1]);
+
+        let result = sentences_to_result(&sentences);
+        let joined: String = result.iter_tokens().map(|t| t.text()).collect();
+        assert_eq!(result.text(), joined.trim());
+    }
+
+    #[test]
     fn aligned_sentence_empty_tokens() {
-        let sentence = AlignedSentence::new(String::new(), vec![]);
+        let sentence = AlignedSentence::new(vec![]);
         assert!((sentence.confidence - 1.0).abs() < 1e-10);
     }
 
@@ -602,11 +700,56 @@ mod tests {
         assert!(!result.is_empty());
     }
 
+    /// `a` is out of time order, as merged context can be: token 20 starts
+    /// early but comes after 1, so `a`'s overlap tokens 1 and 2 are not a
+    /// suffix of `a`.
+    fn unsorted_overlap() -> (Vec<AlignedToken>, Vec<AlignedToken>) {
+        let a = vec![
+            tok(1, " x", 2.1, 0.2),
+            tok(20, " m", 0.5, 0.1),
+            tok(2, " y", 2.4, 0.2),
+        ];
+        let b = vec![tok(1, " x", 2.1, 0.2), tok(7, " q", 2.4, 0.2)];
+        (a, b)
+    }
+
+    #[test]
+    fn merge_contiguous_uses_real_indices() {
+        let (a, b) = unsorted_overlap();
+        let merged = merge_longest_contiguous(&a, &b, 1.0).unwrap();
+        let ids: Vec<usize> = merged.iter().map(|t| t.id).collect();
+        // Keeps `a` up to the match (token 1), then the rest of `b`.
+        assert_eq!(ids, vec![1, 7]);
+    }
+
+    #[test]
+    fn merge_lcs_uses_real_indices() {
+        let (a, b) = unsorted_overlap();
+        let merged = merge_longest_common_subsequence(&a, &b, 1.0);
+        let ids: Vec<usize> = merged.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 7]);
+    }
+
+    #[test]
+    fn merge_uses_latest_end_of_a() {
+        // Token 1 ends at 3.0, after `b` starts at 2.5, but `a`'s last
+        // token ends at 0.7. The chunks overlap, so they must not be
+        // concatenated; with one overlap token in `a`, they split at the
+        // midpoint 2.75.
+        let a = vec![tok(1, " a", 0.0, 3.0), tok(2, " b", 0.5, 0.2)];
+        let b = vec![tok(3, " c", 2.5, 0.2), tok(4, " d", 3.5, 0.2)];
+        let ids: Vec<usize> = merge_overlapping(&a, &b, 0.1)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec![2, 4]);
+    }
+
     #[test]
     fn iter_tokens_matches_tokens() {
         let sentences = vec![
-            AlignedSentence::new("Hello.".to_string(), vec![tok(0, "Hello.", 0.0, 0.5)]),
-            AlignedSentence::new(" World.".to_string(), vec![tok(1, " World.", 1.0, 0.5)]),
+            AlignedSentence::new(vec![tok(0, "Hello.", 0.0, 0.5)]),
+            AlignedSentence::new(vec![tok(1, " World.", 1.0, 0.5)]),
         ];
         let result = sentences_to_result(&sentences);
         let owned: Vec<usize> = result.tokens().iter().map(|t| t.id).collect();
@@ -617,8 +760,8 @@ mod tests {
     #[test]
     fn sentences_to_result_concatenates_text() {
         let sentences = vec![
-            AlignedSentence::new("Hello.".to_string(), vec![tok(0, "Hello.", 0.0, 0.5)]),
-            AlignedSentence::new(" World.".to_string(), vec![tok(1, " World.", 1.0, 0.5)]),
+            AlignedSentence::new(vec![tok(0, "Hello.", 0.0, 0.5)]),
+            AlignedSentence::new(vec![tok(1, " World.", 1.0, 0.5)]),
         ];
         let result = sentences_to_result(&sentences);
         assert_eq!(result.text, "Hello. World.");

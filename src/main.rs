@@ -205,12 +205,12 @@ fn print_debug_features(model: &ParakeetModel, input: &Path) -> Result<()> {
 }
 
 fn print_timestamps(result: &AlignedResult) {
-    for sentence in &result.sentences {
+    for sentence in result.sentences() {
         println!(
             "[{:.3} - {:.3}] {}",
-            sentence.start,
-            sentence.end,
-            sentence.text.trim()
+            sentence.start(),
+            sentence.end(),
+            sentence.text().trim()
         );
     }
 }
@@ -225,14 +225,14 @@ fn format_srt_timestamp(seconds: f64) -> String {
 }
 
 fn print_srt(result: &AlignedResult) {
-    for (idx, sentence) in result.sentences.iter().enumerate() {
+    for (idx, sentence) in result.sentences().iter().enumerate() {
         println!("{}", idx + 1);
         println!(
             "{} --> {}",
-            format_srt_timestamp(sentence.start),
-            format_srt_timestamp(sentence.end)
+            format_srt_timestamp(sentence.start()),
+            format_srt_timestamp(sentence.end())
         );
-        println!("{}", sentence.text.trim());
+        println!("{}", sentence.text().trim());
         println!();
     }
 }
@@ -242,11 +242,11 @@ fn print_output(args: &Args, selected_device: &Device, result: &AlignedResult) -
 
     if matches!(args.format, OutputFormat::Json) {
         let payload = JsonOutput {
-            text: &result.text,
+            text: result.text(),
             model_id: &args.model_id,
             input: args.input.display().to_string(),
             device: format!("{selected_device:?}"),
-            sentences: include_timestamps.then_some(result.sentences.as_slice()),
+            sentences: include_timestamps.then_some(result.sentences()),
             tokens: include_timestamps.then(|| result.tokens()),
         };
         println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -258,7 +258,7 @@ fn print_output(args: &Args, selected_device: &Device, result: &AlignedResult) -
         return Ok(());
     }
 
-    println!("{}", result.text);
+    println!("{}", result.text());
     if include_timestamps {
         println!();
         print_timestamps(result);
@@ -285,7 +285,7 @@ fn print_progressive(
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
     for token in progress.new_tokens {
-        write!(out, "{}", token.text)?;
+        write!(out, "{}", token.text())?;
     }
     if !progress.new_tokens.is_empty() {
         out.flush()?;
@@ -428,14 +428,18 @@ fn main() -> Result<()> {
         debug_log!(
             t0,
             "text_len={} tokens={} sentences={}",
-            result.text.len(),
+            result.text().len(),
             token_count,
-            result.sentences.len()
+            result.sentences().len()
         );
         for (i, tok) in result.iter_tokens().take(20).enumerate() {
             eprintln!(
                 "         tok[{i}] id={} text={:?} start={:.3} dur={:.3} conf={:.3}",
-                tok.id, tok.text, tok.start, tok.duration, tok.confidence
+                tok.id(),
+                tok.text(),
+                tok.start(),
+                tok.duration(),
+                tok.confidence()
             );
         }
         if token_count > 20 {
@@ -480,14 +484,7 @@ mod tests {
 
     #[test]
     fn progressive_output_prints_tokens_then_one_newline() {
-        let token = |id, text: &str| AlignedToken {
-            id,
-            text: text.to_string(),
-            start: 0.0,
-            duration: 0.1,
-            confidence: 1.0,
-            end: 0.1,
-        };
+        let token = |id, text: &str| AlignedToken::new(id, text.to_string(), 0.0, 0.1, 1.0);
         let tokens = [token(1, " hi"), token(2, " there")];
         let mut out = Vec::new();
         print_progressive(&progress(&tokens, 2, false), &mut out).unwrap();
@@ -515,14 +512,7 @@ mod tests {
                 Ok(())
             }
         }
-        let token = AlignedToken {
-            id: 1,
-            text: " hi".to_string(),
-            start: 0.0,
-            duration: 0.1,
-            confidence: 1.0,
-            end: 0.1,
-        };
+        let token = AlignedToken::new(1, " hi".to_string(), 0.0, 0.1, 1.0);
         let tokens = [token];
         assert!(print_progressive(&progress(&tokens, 1, false), &mut Full).is_err());
     }

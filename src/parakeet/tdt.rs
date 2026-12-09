@@ -254,7 +254,7 @@ impl TdtDecoder {
                             step,
                             tokens
                                 .iter()
-                                .map(|t| t.id.to_string())
+                                .map(|t| t.id().to_string())
                                 .collect::<Vec<_>>()
                                 .join(",")
                         );
@@ -370,7 +370,7 @@ mod tests {
     fn greedy_token_with_zero_duration_emits_at_most_max_symbols_per_frame() {
         let tokens = decode(decoder(0, 0, 3), 4, Decoding::Greedy(Greedy));
         assert_eq!(tokens.len(), 4 * 3);
-        let starts: Vec<f64> = tokens.iter().map(|t| t.start / 0.08).collect();
+        let starts: Vec<f64> = tokens.iter().map(|t| t.start() / 0.08).collect();
         assert_eq!(
             starts
                 .iter()
