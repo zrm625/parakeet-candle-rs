@@ -13,8 +13,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
 use parakeet_candle_rs::parakeet::{
-    AlignedResult, AlignedSentence, AlignedToken, Beam, ChunkProgress, Chunking, Decoding,
-    DecodingConfig, Greedy, ParakeetModel, from_config_value, get_logmel, load_audio,
+    AlignedResult, AlignedSentence, AlignedToken, Architecture, Beam, ChunkProgress, Chunking,
+    Decoding, DecodingConfig, Greedy, ParakeetModel, from_config_value, get_logmel, load_audio,
 };
 
 use candle::utils::{cuda_is_available, metal_is_available};
@@ -55,9 +55,10 @@ struct Args {
     #[arg(long, default_value_t = 15.0, value_parser = parse_non_negative_secs)]
     overlap_duration: f64,
 
-    /// Beam size for TDT decoding.
-    #[arg(long)]
-    beam_size: Option<usize>,
+    /// Decode with a beam of this many hypotheses (at least 1). Only TDT and
+    /// TDT-CTC models support beam search.
+    #[arg(long = "beam-size", value_name = "BEAM_SIZE", value_parser = parse_beam)]
+    beam: Option<Beam>,
 
     /// Print decoder internals and token alignment debug data.
     #[arg(long, default_value_t = false)]
@@ -104,6 +105,21 @@ fn parse_non_negative_secs(s: &str) -> Result<f64, String> {
         return Err(format!("must not be negative, got {s}"));
     }
     Ok(secs)
+}
+
+fn parse_beam(s: &str) -> Result<Beam, String> {
+    let beam_size: usize = s.parse().map_err(|e| format!("{e}"))?;
+    Beam::new(beam_size).map_err(|e| e.to_string())
+}
+
+/// Rejects beam search for a model that would silently decode greedily.
+fn validate_beam(architecture: Architecture, beam: Option<&Beam>) -> Result<(), String> {
+    match (architecture, beam) {
+        (Architecture::Tdt | Architecture::TdtCtc, _) | (_, None) => Ok(()),
+        (architecture, Some(_)) => Err(format!(
+            "--beam-size needs a TDT or TDT-CTC model, but the model is {architecture:?}"
+        )),
+    }
 }
 
 /// Rejects a chunk/overlap pair that would never advance through the audio.
@@ -356,15 +372,16 @@ fn main() -> Result<()> {
         debug_log!(t0, "model loaded successfully");
     }
 
+    if let Err(msg) = validate_beam(model.architecture(), args.beam.as_ref()) {
+        Args::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, msg)
+            .exit();
+    }
     let decoding_config = DecodingConfig {
         debug_decode: args.debug,
-        decoding: if let Some(beam_size) = args.beam_size {
-            Decoding::Beam(Beam {
-                beam_size,
-                ..Beam::default()
-            })
-        } else {
-            Decoding::Greedy(Greedy)
+        decoding: match &args.beam {
+            Some(beam) => Decoding::Beam(beam.clone()),
+            None => Decoding::Greedy(Greedy),
         },
         ..DecodingConfig::default()
     };
@@ -469,6 +486,32 @@ mod tests {
             assert!(
                 Chunking::new(chunk, overlap).is_ok(),
                 "stream_chunk_secs={secs} gave zero advance"
+            );
+        }
+    }
+
+    #[test]
+    fn beam_size_must_be_at_least_one() {
+        let args = |beam: &str| {
+            Args::try_parse_from(["parakeet", "--input", "a.wav", "--beam-size", beam])
+        };
+        assert_eq!(args("3").unwrap().beam.unwrap().beam_size(), 3);
+        let err = args("0").unwrap_err().to_string();
+        assert!(err.contains("beam size must be at least 1"), "{err}");
+    }
+
+    #[test]
+    fn beam_search_needs_a_tdt_model() {
+        let beam = Beam::default();
+        for architecture in [Architecture::Tdt, Architecture::TdtCtc] {
+            assert_eq!(validate_beam(architecture, Some(&beam)), Ok(()));
+        }
+        for architecture in [Architecture::Rnnt, Architecture::Ctc] {
+            assert_eq!(validate_beam(architecture, None), Ok(()));
+            let err = validate_beam(architecture, Some(&beam)).unwrap_err();
+            assert!(
+                err.contains("--beam-size needs a TDT or TDT-CTC model"),
+                "{err}"
             );
         }
     }

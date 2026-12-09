@@ -14,29 +14,10 @@ use crate::parakeet::ctc::{AuxCTCArgs, ConvASRDecoder, ConvASRDecoderArgs, CtcDe
 use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, decode_frames};
 use crate::parakeet::rnnt::{JointArgs, JointNetwork, PredictArgs, PredictNetwork, RnntDecoder};
 use crate::parakeet::streaming::{StreamingConfig, StreamingParakeet};
-use crate::parakeet::tdt::{Durations, TdtDecoder};
+use crate::parakeet::tdt::{Beam, Durations, TdtDecoder};
 
 #[derive(Debug, Clone)]
 pub struct Greedy;
-
-#[derive(Debug, Clone)]
-pub struct Beam {
-    pub beam_size: usize,
-    pub length_penalty: f64,
-    pub patience: f64,
-    pub duration_reward: f64,
-}
-
-impl Default for Beam {
-    fn default() -> Self {
-        Self {
-            beam_size: 5,
-            length_penalty: 1.0,
-            patience: 1.0,
-            duration_reward: 0.7,
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub enum Decoding {
@@ -528,13 +509,6 @@ fn time_ratio(pre: &PreprocessArgs, enc: &ConformerArgs) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn beam_default_valid() {
-        let beam = Beam::default();
-        assert!(beam.beam_size >= 1);
-        assert!(beam.patience > 0.0);
-    }
 
     #[test]
     fn time_ratio_is_seconds_per_encoder_frame() {

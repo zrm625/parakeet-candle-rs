@@ -413,10 +413,7 @@ fn beam_matches_reference() {
     let model = load_model(&reference);
     let mel = tensor(&tensors, "mel_f16");
     let config = DecodingConfig {
-        decoding: Decoding::Beam(Beam {
-            beam_size: reference.beam.beam_size,
-            ..Beam::default()
-        }),
+        decoding: Decoding::Beam(Beam::new(reference.beam.beam_size).unwrap()),
         ..DecodingConfig::default()
     };
     let result = model.generate(&mel, &config).unwrap();

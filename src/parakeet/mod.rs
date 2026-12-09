@@ -25,7 +25,8 @@ pub use audio::{AudioReader, PreprocessArgs, get_logmel, load_audio};
 // Long-audio transcription in overlapping windows.
 pub use chunking::{ChunkProgress, Chunking};
 // Decoding strategy selection.
-pub use model::{Beam, Decoding, DecodingConfig, Greedy};
+pub use model::{Decoding, DecodingConfig, Greedy};
+pub use tdt::Beam;
 // Model loading and inference.
 pub use model::{Architecture, ParakeetModel, from_config_value};
 // Incremental transcription with an encoder cache.

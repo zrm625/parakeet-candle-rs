@@ -9,7 +9,7 @@ use candle_nn::ops::log_softmax;
 
 use crate::parakeet::alignment::AlignedToken;
 use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, confidence_from_logits};
-use crate::parakeet::model::{Beam, Decoding, DecodingConfig};
+use crate::parakeet::model::{Decoding, DecodingConfig};
 use crate::parakeet::tokenizer;
 
 /// The frames each TDT duration output advances, from `decoding.durations`.
@@ -44,6 +44,136 @@ impl Deref for Durations {
     }
 }
 
+/// Beam-search settings for TDT decoding.
+///
+/// Start from [`Beam::new`] or [`Beam::default`] and change settings with
+/// the `with_*` methods. Each of them checks the settings and returns an
+/// error for a search that can't produce a transcript, so a `Beam` is
+/// always valid before any audio is encoded.
+///
+/// The search keeps up to `beam_size` hypotheses and stops once
+/// `round(beam_size * patience)` of them have consumed every frame. It
+/// returns the finished hypothesis with the best score divided by
+/// `tokens ^ length_penalty`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Beam {
+    beam_size: NonZeroUsize,
+    length_penalty: f64,
+    patience: f64,
+    duration_reward: f64,
+    /// `round(beam_size * patience)`: finished hypotheses to collect before
+    /// the search stops.
+    max_candidates: NonZeroUsize,
+}
+
+impl Default for Beam {
+    /// parakeet-mlx's defaults: a beam of 5, length penalty 1, patience 1
+    /// and duration reward 0.7.
+    fn default() -> Self {
+        const BEAM_SIZE: NonZeroUsize = NonZeroUsize::new(5).unwrap();
+        Self {
+            beam_size: BEAM_SIZE,
+            length_penalty: 1.0,
+            patience: 1.0,
+            duration_reward: 0.7,
+            max_candidates: BEAM_SIZE,
+        }
+    }
+}
+
+impl Beam {
+    /// The default settings with a beam of `beam_size` hypotheses, which
+    /// must be at least 1.
+    pub fn new(beam_size: usize) -> Result<Self> {
+        let beam_size = NonZeroUsize::new(beam_size)
+            .ok_or_else(|| candle::Error::Msg("beam size must be at least 1, got 0".to_string()))?;
+        Self {
+            beam_size,
+            ..Self::default()
+        }
+        .validated()
+    }
+
+    /// Sets the exponent of the token count that divides each finished
+    /// hypothesis's score. It must be finite.
+    pub fn with_length_penalty(self, length_penalty: f64) -> Result<Self> {
+        Self {
+            length_penalty,
+            ..self
+        }
+        .validated()
+    }
+
+    /// Sets how many finished hypotheses to collect, as a multiple of the
+    /// beam size. It must be finite, and `beam_size * patience` must round to
+    /// at least 1.
+    pub fn with_patience(self, patience: f64) -> Result<Self> {
+        Self { patience, ..self }.validated()
+    }
+
+    /// Sets the weight of the duration log-probability in each step's score.
+    /// The token log-probability gets `1 - duration_reward`. It must be in
+    /// `[0, 1]`.
+    pub fn with_duration_reward(self, duration_reward: f64) -> Result<Self> {
+        Self {
+            duration_reward,
+            ..self
+        }
+        .validated()
+    }
+
+    pub fn beam_size(&self) -> usize {
+        self.beam_size.get()
+    }
+
+    pub fn length_penalty(&self) -> f64 {
+        self.length_penalty
+    }
+
+    pub fn patience(&self) -> f64 {
+        self.patience
+    }
+
+    pub fn duration_reward(&self) -> f64 {
+        self.duration_reward
+    }
+
+    /// Checks every setting and recomputes `max_candidates`.
+    fn validated(self) -> Result<Self> {
+        let err = |msg: String| Err(candle::Error::Msg(msg));
+        if !self.length_penalty.is_finite() {
+            return err(format!(
+                "beam length penalty must be finite, got {}",
+                self.length_penalty
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.duration_reward) {
+            return err(format!(
+                "beam duration reward must be between 0 and 1, got {}",
+                self.duration_reward
+            ));
+        }
+        if !self.patience.is_finite() {
+            return err(format!(
+                "beam patience must be finite, got {}",
+                self.patience
+            ));
+        }
+        // `as` saturates, so a huge product can't wrap to a small count.
+        let candidates = (self.beam_size.get() as f64 * self.patience).round() as usize;
+        let Some(max_candidates) = NonZeroUsize::new(candidates) else {
+            return err(format!(
+                "beam size {} times patience {} must round to at least 1",
+                self.beam_size, self.patience
+            ));
+        };
+        Ok(Self {
+            max_candidates,
+            ..self
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TdtDecoder {
     pub(crate) transducer: Transducer,
@@ -64,6 +194,14 @@ struct Hypothesis {
     tokens: Vec<AlignedToken>,
 }
 
+impl Hypothesis {
+    /// The score that ranks finished hypotheses: the log-probability score
+    /// divided by `tokens ^ length_penalty`.
+    fn final_score(&self, length_penalty: f64) -> f64 {
+        self.score / (self.tokens.len().max(1) as f64).powf(length_penalty)
+    }
+}
+
 impl Decoder for TdtDecoder {
     fn vocabulary(&self) -> &[String] {
         &self.vocabulary
@@ -77,7 +215,10 @@ impl Decoder for TdtDecoder {
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
         match &config.decoding {
             Decoding::Greedy(_) => self.decode_greedy(features, state, config),
-            Decoding::Beam(beam) => self.decode_beam(features, state, beam, config),
+            Decoding::Beam(beam) => {
+                let best = self.beam_search(features, state, beam, config)?;
+                Ok((best.tokens, best.state))
+            }
         }
     }
 }
@@ -145,26 +286,22 @@ impl TdtDecoder {
         Ok((hypothesis, state))
     }
 
-    fn decode_beam(
+    /// Returns the best hypothesis that has consumed every frame.
+    fn beam_search(
         &self,
         feature: &Tensor,
         state: &DecoderState,
         beam: &Beam,
         config: &DecodingConfig,
-    ) -> Result<(Vec<AlignedToken>, DecoderState)> {
-        if beam.beam_size == 0 {
-            return Err(candle::Error::Msg("beam_size must be >= 1".to_string()));
-        }
-        if beam.patience <= 0.0 {
-            return Err(candle::Error::Msg("beam patience must be > 0".to_string()));
-        }
+    ) -> Result<Hypothesis> {
         let length = feature.dim(1)?;
-        let beam_token = beam.beam_size.min(self.vocabulary.len() + 1);
-        let beam_duration = beam.beam_size.min(self.durations.len());
-        let max_candidates = ((beam.beam_size as f64) * beam.patience).round() as usize;
+        let beam_size = beam.beam_size.get();
+        let beam_token = beam_size.min(self.vocabulary.len() + 1);
+        let beam_duration = beam_size.min(self.durations.len());
+        let max_candidates = beam.max_candidates.get();
         let tr = self.time_ratio;
 
-        let mut finished = Vec::new();
+        let mut finished: Vec<Hypothesis> = Vec::new();
         let mut active = vec![Hypothesis {
             score: 0.0,
             step: 0,
@@ -180,7 +317,25 @@ impl TdtDecoder {
             );
         }
 
-        while finished.len() < max_candidates && !active.is_empty() {
+        // parakeet-mlx stops once `max_candidates` hypotheses have finished,
+        // then may return an active one. This search also continues while an
+        // active hypothesis outscores every finished one, so that it can
+        // finish instead. Every round expands each active hypothesis into at
+        // least one candidate, and every candidate either finishes or stays
+        // active, so the loop only ends with a finished hypothesis. It does
+        // end: a hypothesis advances a frame at least every `max_symbols`
+        // rounds.
+        loop {
+            let best_finished = finished
+                .iter()
+                .map(|h| h.final_score(beam.length_penalty))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let leader_finished = active
+                .iter()
+                .all(|h| h.final_score(beam.length_penalty) <= best_finished);
+            if active.is_empty() || (finished.len() >= max_candidates && leader_finished) {
+                break;
+            }
             let mut candidates: HashMap<String, Hypothesis> = HashMap::new();
             for hyp in active.iter() {
                 let out = self
@@ -299,20 +454,18 @@ impl TdtDecoder {
                     .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            active = active_list.into_iter().take(beam.beam_size).collect();
+            active = active_list.into_iter().take(beam_size).collect();
         }
 
-        let mut all = finished;
-        all.extend(active);
-
-        let Some(best) = all.into_iter().max_by(|a, b| {
-            let score_a = a.score / (a.tokens.len().max(1) as f64).powf(beam.length_penalty);
-            let score_b = b.score / (b.tokens.len().max(1) as f64).powf(beam.length_penalty);
-            score_a
-                .partial_cmp(&score_b)
+        // Only finished hypotheses have consumed every frame.
+        let Some(best) = finished.into_iter().max_by(|a, b| {
+            a.final_score(beam.length_penalty)
+                .partial_cmp(&b.final_score(beam.length_penalty))
                 .unwrap_or(std::cmp::Ordering::Equal)
         }) else {
-            return Ok((Vec::new(), state.clone()));
+            return Err(candle::Error::Msg(
+                "internal error: beam search ended without a finished hypothesis".to_string(),
+            ));
         };
         if config.debug_decode {
             eprintln!(
@@ -321,7 +474,7 @@ impl TdtDecoder {
                 best.tokens.len()
             );
         }
-        Ok((best.tokens, best.state))
+        Ok(best)
     }
 }
 
@@ -389,10 +542,7 @@ mod tests {
     #[test]
     fn beam_with_zero_duration_emits_at_most_max_symbols_per_frame() {
         // With a beam of one, every hypothesis takes duration 0.
-        let beam = Beam {
-            beam_size: 1,
-            ..Beam::default()
-        };
+        let beam = Beam::new(1).unwrap();
         let tokens = decode(decoder(0, 0, 3), 4, Decoding::Beam(beam));
         assert_eq!(tokens.len(), 4 * 3);
     }
@@ -414,10 +564,7 @@ mod tests {
             &candle::Device::Cpu,
         )
         .unwrap();
-        let beam = Decoding::Beam(Beam {
-            beam_size: 1,
-            ..Beam::default()
-        });
+        let beam = Decoding::Beam(Beam::new(1).unwrap());
         for decoding in [Decoding::Greedy(Greedy), beam] {
             let decoder = decoder();
             let features = features.clone();
@@ -430,6 +577,105 @@ mod tests {
                     .unwrap();
             assert!(tokens.is_empty());
         }
+    }
+
+    /// The issue #5 example: one token ("a", blank is id 1), one frame and
+    /// durations `[0, 1]`. Token and duration probabilities are both
+    /// `[0.9, 0.1]`. With a beam of 2, "a" and blank with duration 1 finish in
+    /// the first round, which meets parakeet-mlx's stopping rule. "a" with
+    /// duration 0 scores higher but is still on frame 0.
+    fn issue_example_search() -> Hypothesis {
+        let (p, q) = (0.9f32.ln(), 0.1f32.ln());
+        let decoder = TdtDecoder {
+            transducer: constant_transducer(&[p, q, p, q]),
+            vocabulary: vec!["a".to_string()],
+            durations: Durations::try_from(vec![0, 1]).unwrap(),
+            max_symbols: NonZeroUsize::new(10).unwrap(),
+            time_ratio: 0.08,
+        };
+        finishes(move || {
+            decoder.beam_search(
+                &test_features(1),
+                &DecoderState::default(),
+                &Beam::new(2).unwrap(),
+                &DecodingConfig::default(),
+            )
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn beam_returns_only_finished_hypotheses() {
+        let best = issue_example_search();
+        assert_eq!(best.step, 1, "the winner stopped at frame {}", best.step);
+        assert!(!best.tokens.is_empty());
+    }
+
+    #[test]
+    fn beam_keeps_searching_while_an_active_hypothesis_leads() {
+        // Stopping after the first round would return "a" with duration 1,
+        // although "a" with duration 0 led and can still finish.
+        let (p, q) = (0.9f64.ln(), 0.1f64.ln());
+        let first_round_best = 0.3 * p + 0.7 * q;
+        let best = issue_example_search();
+        assert!(
+            best.final_score(1.0) > first_round_best + 1e-6,
+            "best final score {} after {} tokens",
+            best.final_score(1.0),
+            best.tokens.len()
+        );
+    }
+
+    #[test]
+    fn beam_default_is_parakeet_mlx_default() {
+        let beam = Beam::default();
+        assert_eq!(beam, Beam::new(5).unwrap());
+        assert_eq!(beam.beam_size(), 5);
+        assert_eq!(beam.length_penalty(), 1.0);
+        assert_eq!(beam.patience(), 1.0);
+        assert_eq!(beam.duration_reward(), 0.7);
+        assert_eq!(beam.max_candidates.get(), 5);
+    }
+
+    #[test]
+    fn beam_rejects_settings_that_cannot_decode() {
+        let message = |beam: Result<Beam>| beam.unwrap_err().to_string();
+        let beam = || Beam::new(1).unwrap();
+
+        assert!(message(Beam::new(0)).contains("beam size must be at least 1"));
+        for patience in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = message(beam().with_patience(patience));
+            assert!(err.contains("patience must be finite"), "{err}");
+        }
+        // These round to zero candidates, which used to decode nothing.
+        for patience in [0.1, 0.0, -1.0] {
+            let err = message(beam().with_patience(patience));
+            assert!(err.contains("must round to at least 1"), "{err}");
+        }
+        for penalty in [f64::NAN, f64::INFINITY] {
+            let err = message(beam().with_length_penalty(penalty));
+            assert!(err.contains("length penalty must be finite"), "{err}");
+        }
+        for reward in [f64::NAN, -0.1, 1.1] {
+            let err = message(beam().with_duration_reward(reward));
+            assert!(
+                err.contains("duration reward must be between 0 and 1"),
+                "{err}"
+            );
+        }
+
+        // The edges of each range are accepted.
+        let edges = beam()
+            .with_patience(0.5)
+            .and_then(|b| b.with_length_penalty(-2.0))
+            .and_then(|b| b.with_duration_reward(0.0))
+            .and_then(|b| b.with_duration_reward(1.0))
+            .unwrap();
+        assert_eq!(edges.max_candidates.get(), 1);
+        assert_eq!(edges.patience(), 0.5);
+        // A huge patience saturates instead of wrapping.
+        let huge = beam().with_patience(1e300).unwrap();
+        assert_eq!(huge.max_candidates.get(), usize::MAX);
     }
 
     #[test]
