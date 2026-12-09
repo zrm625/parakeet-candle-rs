@@ -30,7 +30,6 @@ pub enum Decoding {
 pub struct DecodingConfig {
     pub decoding: Decoding,
     pub sentence: SentenceConfig,
-    pub debug_decode: bool,
 }
 
 impl Default for DecodingConfig {
@@ -38,7 +37,6 @@ impl Default for DecodingConfig {
         Self {
             decoding: Decoding::Greedy(Greedy),
             sentence: SentenceConfig::default(),
-            debug_decode: false,
         }
     }
 }
@@ -544,7 +542,6 @@ mod tests {
     fn decoding_config_default_is_greedy() {
         let config = DecodingConfig::default();
         assert!(matches!(config.decoding, Decoding::Greedy(_)));
-        assert!(!config.debug_decode);
     }
 
     #[test]

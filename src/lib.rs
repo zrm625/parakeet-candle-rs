@@ -17,6 +17,13 @@
 //!   [`StreamingParakeet`](parakeet::StreamingParakeet) for incremental
 //!   transcription with a rotating encoder cache.
 //!
+//! # Logging
+//!
+//! The crate never writes to stdout or stderr. Decoders report their
+//! internals through the [`log`](https://docs.rs/log) crate: beam search
+//! summaries at `debug` level, and each greedy TDT step at `trace` level.
+//! Install a logger such as `env_logger` to see them.
+//!
 //! # Example
 //!
 //! This example uses `candle-core` under the name `candle`, as this crate's
