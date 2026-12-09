@@ -656,14 +656,14 @@ impl Conformer {
     /// Encodes a whole (B, T, F) log-mel batch with the configured attention.
     /// A batch with no frames gives `(B, 0, d_model)` features and zero
     /// lengths.
-    pub(crate) fn forward(&mut self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+    pub(crate) fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         self.forward_inner::<ConformerCache>(x, None, None)
     }
 
     /// Encodes the next streaming window, reading and updating one cache per
     /// layer. `local_override` replaces the configured local attention window.
     pub(crate) fn forward_with_cache<C: CacheLike>(
-        &mut self,
+        &self,
         x: &Tensor,
         cache: &mut [C],
         local_override: Option<LocalContext>,
@@ -672,7 +672,7 @@ impl Conformer {
     }
 
     fn forward_inner<C: CacheLike>(
-        &mut self,
+        &self,
         x: &Tensor,
         mut cache: Option<&mut [C]>,
         local_override: Option<LocalContext>,
@@ -693,7 +693,7 @@ impl Conformer {
         };
 
         let mut pos_emb = None;
-        if let Some(pos_enc) = &mut self.pos_enc {
+        if let Some(pos_enc) = &self.pos_enc {
             let offset = cache
                 .as_ref()
                 .and_then(|c| c.first().map(|c| c.cached_len()))
@@ -825,7 +825,7 @@ mod tests {
     #[test]
     fn encoder_returns_empty_result_for_zero_frames() {
         for factor in [1, 8] {
-            let mut encoder = tiny_encoder(factor);
+            let encoder = tiny_encoder(factor);
             let mel = Tensor::zeros((2, 0, 16), DType::F32, &candle::Device::Cpu).unwrap();
             let (features, lengths) = encoder.forward(&mel).unwrap();
             assert_eq!(features.dims3().unwrap(), (2, 0, 8), "factor {factor}");
@@ -836,11 +836,33 @@ mod tests {
     #[test]
     fn encoder_subsamples_by_the_configured_factor() {
         for (factor, frames) in [(1, 16), (2, 8), (4, 4), (8, 2)] {
-            let mut encoder = tiny_encoder(factor);
+            let encoder = tiny_encoder(factor);
             let mel = Tensor::zeros((1, 16, 16), DType::F32, &candle::Device::Cpu).unwrap();
             let (features, lengths) = encoder.forward(&mel).unwrap();
             assert_eq!(features.dims3().unwrap(), (1, frames, 8), "factor {factor}");
             assert_eq!(lengths.to_vec1::<i64>().unwrap(), vec![frames as i64]);
         }
+    }
+
+    #[test]
+    fn encoder_runs_from_several_threads_through_a_shared_borrow() {
+        // 100 frames exceed `pos_emb_max_len` (64), the case that used to
+        // grow the positional table and so needed `&mut self`.
+        let encoder = tiny_encoder(1);
+        let mel = Tensor::randn(0f32, 1f32, (1, 100, 16), &candle::Device::Cpu).unwrap();
+        let expected = encoder.forward(&mel).unwrap().0;
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| encoder.forward(&mel).unwrap().0))
+                .collect();
+            for worker in workers {
+                let features = worker.join().unwrap();
+                assert_eq!(features.dims3().unwrap(), (1, 100, 8));
+                assert_eq!(
+                    features.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                    expected.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+                );
+            }
+        });
     }
 }

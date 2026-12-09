@@ -256,7 +256,14 @@ impl RelPositionalEncoding {
         Tensor::from_vec(data, (1, len, d_model), device)?.to_dtype(DType::F32)
     }
 
-    pub(crate) fn forward(&mut self, x: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
+    /// Scales `x` and returns the relative position embeddings for
+    /// `offset` cached frames followed by the frames of `x`.
+    ///
+    /// Inputs up to `max_len` frames slice the table built at load time.
+    /// Longer inputs build a table for this call only, so the encoding is
+    /// never mutated and a model can run inference from several threads.
+    /// Both paths produce the same values for the same positions.
+    pub(crate) fn forward(&self, x: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
         let (_, seq_len, _) = x.dims3()?;
         let input_len = seq_len + offset;
         if input_len == 0 {
@@ -264,16 +271,16 @@ impl RelPositionalEncoding {
                 "relative positional encoding needs at least one frame".to_string(),
             ));
         }
-        if input_len > self.max_len {
-            self.max_len = input_len + 1;
-            self.pe = Self::build_pe(self.d_model, self.max_len, x.device())?;
-        }
+        let pos_emb = if input_len > self.max_len {
+            Self::build_pe(self.d_model, input_len, x.device())?
+        } else {
+            // The table holds positions `max_len - 1` down to
+            // `-(max_len - 1)`, with position 0 at index `max_len - 1`.
+            let center = self.max_len - 1;
+            self.pe
+                .narrow(1, center - (input_len - 1), 2 * input_len - 1)?
+        };
         let x = (x * self.scale)?;
-        let buffer_len = self.pe.dims3()?.1;
-        let center = buffer_len / 2;
-        let start_idx = center.saturating_sub(input_len - 1);
-        let end_idx = (center + input_len).min(buffer_len);
-        let pos_emb = self.pe.narrow(1, start_idx, end_idx - start_idx)?;
         Ok((x, pos_emb))
     }
 }
@@ -285,11 +292,30 @@ mod tests {
     #[test]
     fn rel_pos_encoding_rejects_zero_frames() {
         let device = Device::Cpu;
-        let mut pos_enc = RelPositionalEncoding::new(8, 16, false, &device).unwrap();
+        let pos_enc = RelPositionalEncoding::new(8, 16, false, &device).unwrap();
         let empty = Tensor::zeros((1, 0, 8), DType::F32, &device).unwrap();
         assert!(pos_enc.forward(&empty, 0).is_err());
         // With cached frames before it, an empty chunk still has positions.
         let (_, pos) = pos_enc.forward(&empty, 3).unwrap();
         assert_eq!(pos.dims3().unwrap(), (1, 5, 8));
+    }
+
+    #[test]
+    fn rel_pos_encoding_beyond_max_len_matches_a_larger_table() {
+        let device = Device::Cpu;
+        let small = RelPositionalEncoding::new(8, 4, false, &device).unwrap();
+        let large = RelPositionalEncoding::new(8, 32, false, &device).unwrap();
+        for (frames, offset) in [(1, 0), (4, 0), (5, 0), (3, 6), (20, 0)] {
+            let x = Tensor::zeros((1, frames, 8), DType::F32, &device).unwrap();
+            let (_, from_small) = small.forward(&x, offset).unwrap();
+            let (_, from_large) = large.forward(&x, offset).unwrap();
+            let input_len = frames + offset;
+            assert_eq!(from_small.dims3().unwrap(), (1, 2 * input_len - 1, 8));
+            assert_eq!(
+                from_small.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                from_large.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                "frames {frames}, offset {offset}"
+            );
+        }
     }
 }

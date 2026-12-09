@@ -323,7 +323,7 @@ fn assert_transcript(label: &str, actual: &AlignedResult, expected: &TranscriptR
 fn encoder_matches_reference() {
     let reference = reference();
     let tensors = tensors();
-    let mut model = load_model(&reference);
+    let model = load_model(&reference);
     assert!(
         model.architecture() == Architecture::Tdt,
         "fixtures are for a TDT model, got {:?}",
@@ -396,7 +396,7 @@ fn encoder_matches_reference() {
 fn greedy_matches_reference() {
     let reference = reference();
     let tensors = tensors();
-    let mut model = load_model(&reference);
+    let model = load_model(&reference);
     let mel = tensor(&tensors, "mel_f16");
     let result = model.generate(&mel, &DecodingConfig::default()).unwrap();
     assert_transcript("greedy", &result[0], &reference.greedy);
@@ -409,7 +409,7 @@ fn greedy_matches_reference() {
 fn beam_matches_reference() {
     let reference = reference();
     let tensors = tensors();
-    let mut model = load_model(&reference);
+    let model = load_model(&reference);
     let mel = tensor(&tensors, "mel_f16");
     let config = DecodingConfig {
         decoding: Decoding::Beam(Beam {
@@ -431,7 +431,7 @@ fn beam_matches_reference() {
 #[ignore = "needs model weights from the Hugging Face Hub"]
 fn transcribe_file_matches_reference() {
     let reference = reference();
-    let mut model = load_model(&reference);
+    let model = load_model(&reference);
     let result = model
         .transcribe(
             &fixture_dir().join(&reference.audio.file),
@@ -450,7 +450,7 @@ fn transcribe_file_matches_reference() {
 /// Streams the clip through `StreamingParakeet` with the settings of one
 /// recorded parakeet-mlx run, in chunks of `chunk_seconds`.
 fn stream_clip(
-    model: &mut ParakeetModel,
+    model: &ParakeetModel,
     audio: &[f32],
     sample_rate: usize,
     s: &StreamingRef,
@@ -489,7 +489,7 @@ fn streaming_config(reference: &Reference, context_size: (usize, usize)) -> &Str
 /// normalised over a partial window, differently in the two implementations.
 /// One extra edit absorbs that; a broken cache or decoder state costs many.
 fn check_streaming(
-    model: &mut ParakeetModel,
+    model: &ParakeetModel,
     reference: &Reference,
     audio: &[f32],
     s: &StreamingRef,
@@ -563,12 +563,12 @@ fn check_streaming(
 fn streaming_close_to_offline() {
     let reference = reference();
     let audio = clip(&reference);
-    let mut model = load_model(&reference);
+    let model = load_model(&reference);
     let failures: Vec<String> = [(256, 256), (128, 16), (64, 16)]
         .into_iter()
         .filter_map(|context| {
             check_streaming(
-                &mut model,
+                &model,
                 &reference,
                 &audio,
                 streaming_config(&reference, context),

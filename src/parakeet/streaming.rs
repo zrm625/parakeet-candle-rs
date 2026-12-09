@@ -43,7 +43,7 @@ pub enum StreamingAttention {
 /// the end of the stream. The model is not modified.
 #[derive(Debug)]
 pub struct StreamingParakeet<'a> {
-    model: &'a mut ParakeetModel,
+    model: &'a ParakeetModel,
     cache: Vec<RotatingConformerCache>,
     /// Raw audio samples pending hop-alignment.
     audio_buffer: Vec<f32>,
@@ -66,7 +66,7 @@ pub struct StreamingParakeet<'a> {
 
 impl<'a> StreamingParakeet<'a> {
     pub(crate) fn new(
-        model: &'a mut ParakeetModel,
+        model: &'a ParakeetModel,
         config: StreamingConfig,
         decoding_config: DecodingConfig,
     ) -> Result<Self> {
