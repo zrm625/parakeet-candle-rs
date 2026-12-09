@@ -198,7 +198,7 @@ impl ChunkMerger {
     }
 
     /// Reports the pending tokens that start before the next window, which
-    /// starts at `next_offset` samples, and returns them.
+    /// starts at `next_offset` samples, and returns them by start time.
     fn take_stable(&mut self, next_offset: usize) -> &[AlignedToken] {
         let boundary = self.secs(next_offset);
         let (stable, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
@@ -206,15 +206,26 @@ impl ChunkMerger {
             .partition(|t| t.start < boundary);
         self.pending = pending;
         self.boundary = boundary;
-        let start = self.reported.len();
-        self.reported.extend(stable);
-        &self.reported[start..]
+        self.report(stable)
     }
 
-    /// Reports every pending token and returns them.
+    /// Reports every pending token and returns them by start time.
     fn take_rest(&mut self) -> &[AlignedToken] {
+        let rest = std::mem::take(&mut self.pending);
+        self.report(rest)
+    }
+
+    /// Appends `tokens` to the reported tokens, sorted by start time.
+    ///
+    /// A merge can leave tokens out of order, and [`AlignedSentence`] sorts
+    /// each sentence's tokens by start. Reporting in start order keeps the
+    /// reported order equal to the returned result's.
+    ///
+    /// [`AlignedSentence`]: crate::parakeet::alignment::AlignedSentence
+    fn report(&mut self, mut tokens: Vec<AlignedToken>) -> &[AlignedToken] {
+        tokens.sort_by(|a, b| a.start.total_cmp(&b.start));
         let start = self.reported.len();
-        self.reported.append(&mut self.pending);
+        self.reported.append(&mut tokens);
         &self.reported[start..]
     }
 
@@ -714,6 +725,22 @@ mod tests {
             ],
         );
         assert_eq!(result, vec![1, 2, 9, 2]);
+        assert_eq!(seen, result);
+    }
+
+    #[test]
+    fn progress_matches_result_when_merge_reorders_tokens() {
+        // The merge keeps 1 from window [0,3) at 2.32 s, then continues with
+        // 9 from window [2,5) at 2.08 s, out of time order. The result's
+        // sentence lists 9 first, so the progressive output must too.
+        let (seen, result) = run_scripted(
+            5,
+            &[
+                vec![(1, 2.32, 2.4), (5, 2.8, 2.9)],
+                vec![(1, 0.0, 0.05), (9, 0.08, 0.1)],
+            ],
+        );
+        assert_eq!(result, vec![9, 1]);
         assert_eq!(seen, result);
     }
 
