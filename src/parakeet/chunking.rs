@@ -3,9 +3,9 @@
 //!
 //! [`ChunkMerger`] owns the part every caller shares: shift a window's tokens
 //! to absolute time, merge them with the tokens so far, and track which
-//! tokens can no longer change. The two loops differ only in how they read
-//! windows and when they stop, and they keep the exact boundary rules of the
-//! two paths they replaced.
+//! tokens are final. The two loops differ only in how they read windows:
+//! [`transcribe_slice`] has all the audio up front, and [`transcribe_source`]
+//! reads it incrementally and reports final tokens as it goes.
 
 use candle::Result;
 
@@ -118,30 +118,42 @@ pub(crate) struct WindowSamples {
 pub struct ChunkProgress<'a> {
     /// Seconds of audio read so far.
     pub processed_secs: f64,
-    /// Tokens that start before the next window's overlap and have not been
-    /// reported yet, in order. They are suitable for progressive display,
-    /// but a later merge can still revise them in rare cases. The returned
-    /// [`AlignedResult`] is the authoritative transcript. On the last call,
-    /// every remaining token.
+    /// Tokens that became final since the last call, in order. A token
+    /// becomes final once it starts before the next window, and later
+    /// windows never change it. Joining `new_tokens` across all calls gives
+    /// exactly the tokens of the returned [`AlignedResult`], in order. On the
+    /// last call, every remaining token.
     pub new_tokens: &'a [AlignedToken],
-    /// Total merged tokens so far.
+    /// Total merged tokens so far, final or not.
     pub total_tokens: usize,
     /// `true` on the last call.
     pub done: bool,
 }
 
+/// Merges window results into one token list.
+///
+/// Tokens are either reported or pending. Every reported token starts
+/// before `boundary` and every pending token at or after it, so a window
+/// that starts at `boundary` can only change pending tokens.
 struct ChunkMerger {
     window: WindowSamples,
-    tokens: Vec<AlignedToken>,
-    emitted: usize,
+    /// Tokens returned by [`Self::take_stable`]. Later merges keep them as
+    /// they are.
+    reported: Vec<AlignedToken>,
+    /// Tokens the next merge may still drop or replace.
+    pending: Vec<AlignedToken>,
+    /// Start of the next window in seconds, or negative infinity before
+    /// anything is reported.
+    boundary: f64,
 }
 
 impl ChunkMerger {
     fn new(window: WindowSamples) -> Self {
         Self {
             window,
-            tokens: Vec::new(),
-            emitted: 0,
+            reported: Vec::new(),
+            pending: Vec::new(),
+            boundary: f64::NEG_INFINITY,
         }
     }
 
@@ -149,51 +161,77 @@ impl ChunkMerger {
         samples as f64 / self.window.sample_rate as f64
     }
 
+    fn total_tokens(&self) -> usize {
+        self.reported.len() + self.pending.len()
+    }
+
     /// Adds the result for the window that starts at `offset` samples.
+    ///
+    /// The merge sees the reported tokens too, so it can still recognize
+    /// words that the new window repeats. Its output keeps only tokens at
+    /// or after `boundary`: every token from the new window, and the pending
+    /// tokens it chose. The reported tokens stay as they were, even where
+    /// the merge would have dropped or replaced them.
     fn push(&mut self, offset: usize, mut window: AlignedResult) {
         let offset_secs = self.secs(offset);
+        debug_assert!(
+            offset_secs >= self.boundary,
+            "window starts before the boundary"
+        );
         for sentence in window.sentences.iter_mut() {
             for token in sentence.tokens.iter_mut() {
                 token.start += offset_secs;
                 token.end = token.start + token.duration;
             }
         }
-        let window_tokens = window.tokens();
-        self.tokens = if self.tokens.is_empty() {
-            window_tokens
-        } else {
-            merge_overlapping(
-                &self.tokens,
-                &window_tokens,
-                self.window.chunking.overlap_secs,
-            )
-        };
+        let context: Vec<AlignedToken> =
+            self.reported.iter().chain(&self.pending).cloned().collect();
+        let boundary = self.boundary;
+        self.pending = merge_overlapping(
+            &context,
+            &window.tokens(),
+            self.window.chunking.overlap_secs,
+        )
+        .into_iter()
+        .filter(|t| t.start >= boundary)
+        .collect();
     }
 
-    /// Tokens that start before the next window's overlap, which begins
-    /// `chunk - overlap` seconds after the window at `offset`, and have not
-    /// been returned yet.
-    fn take_stable(&mut self, offset: usize) -> &[AlignedToken] {
-        let chunking = self.window.chunking;
-        let boundary = self.secs(offset) + chunking.chunk_secs - chunking.overlap_secs;
-        let stable = self
-            .tokens
-            .iter()
-            .position(|t| t.start >= boundary)
-            .unwrap_or(self.tokens.len());
-        let start = self.emitted.min(stable);
-        self.emitted = self.emitted.max(stable);
-        &self.tokens[start..stable]
+    /// Reports the pending tokens that start before the next window, which
+    /// starts at `next_offset` samples, and returns them by start time.
+    fn take_stable(&mut self, next_offset: usize) -> &[AlignedToken] {
+        let boundary = self.secs(next_offset);
+        let (stable, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|t| t.start < boundary);
+        self.pending = pending;
+        self.boundary = boundary;
+        self.report(stable)
     }
 
+    /// Reports every pending token and returns them by start time.
     fn take_rest(&mut self) -> &[AlignedToken] {
-        let start = self.emitted.min(self.tokens.len());
-        self.emitted = self.tokens.len();
-        &self.tokens[start..]
+        let rest = std::mem::take(&mut self.pending);
+        self.report(rest)
     }
 
-    fn finish(self, sentence: &SentenceConfig) -> AlignedResult {
-        sentences_to_result(&tokens_to_sentences(&self.tokens, sentence))
+    /// Appends `tokens` to the reported tokens, sorted by start time.
+    ///
+    /// A merge can leave tokens out of order, and [`AlignedSentence`] sorts
+    /// each sentence's tokens by start. Reporting in start order keeps the
+    /// reported order equal to the returned result's.
+    ///
+    /// [`AlignedSentence`]: crate::parakeet::alignment::AlignedSentence
+    fn report(&mut self, mut tokens: Vec<AlignedToken>) -> &[AlignedToken] {
+        tokens.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let start = self.reported.len();
+        self.reported.append(&mut tokens);
+        &self.reported[start..]
+    }
+
+    fn finish(mut self, sentence: &SentenceConfig) -> AlignedResult {
+        self.reported.append(&mut self.pending);
+        sentences_to_result(&tokens_to_sentences(&self.reported, sentence))
     }
 }
 
@@ -230,7 +268,8 @@ pub(crate) fn transcribe_slice(
 
 /// A source of samples read incrementally, such as [`AudioReader`].
 pub(crate) trait SampleSource {
-    /// Reads up to `n` samples; an empty result means end of input.
+    /// Reads `n` samples, or fewer only when the input ends first. An empty
+    /// result means end of input.
     fn read_chunk(&mut self, n: usize) -> Result<Vec<f32>>;
     fn position_secs(&self) -> f64;
 }
@@ -248,11 +287,15 @@ impl SampleSource for AudioReader {
 /// Transcribes audio read incrementally from `source`, holding at most one
 /// window in memory.
 ///
-/// A window is the last one when it is shorter than a full chunk, so input
-/// that ends exactly on a window boundary also decodes the overlap-only
-/// tail. A window shorter than one hop stops the loop without decoding.
-/// `on_progress` receives newly stable tokens after each window and the
-/// remaining tokens at the end. An error from it stops transcription.
+/// It decodes the same windows as [`transcribe_slice`] on the same audio,
+/// except that input shorter than one hop is not decoded at all. A window is
+/// the last one when it is shorter than a full chunk or when the input ends
+/// right after it, so an overlap that was already decoded is never decoded
+/// again on its own.
+///
+/// `on_progress` receives newly final tokens after each window and the
+/// remaining tokens at the end; see [`ChunkProgress`]. An error from it
+/// stops transcription.
 pub(crate) fn transcribe_source(
     source: &mut impl SampleSource,
     window: WindowSamples,
@@ -262,27 +305,26 @@ pub(crate) fn transcribe_source(
 ) -> Result<AlignedResult> {
     let mut merger = ChunkMerger::new(window);
     let mut offset = 0usize;
+    // The overlap of the previous window, which it has already decoded.
     let mut leftover: Vec<f32> = Vec::new();
 
     loop {
-        let mut chunk = std::mem::take(&mut leftover);
-        let needed = window.chunk.saturating_sub(chunk.len());
-        if needed > 0 {
-            let new = source.read_chunk(needed)?;
-            if new.is_empty() && chunk.is_empty() {
-                break;
-            }
-            chunk.extend_from_slice(&new);
+        let new = source.read_chunk(window.chunk - leftover.len())?;
+        if new.is_empty() {
+            break;
         }
+        let mut chunk = std::mem::take(&mut leftover);
+        chunk.extend_from_slice(&new);
         if chunk.len() < window.hop_length {
             break;
         }
 
         merger.push(offset, generate(&chunk)?);
-        let total_tokens = merger.tokens.len();
+        let next_offset = offset + window.advance;
+        let total_tokens = merger.total_tokens();
         on_progress(ChunkProgress {
             processed_secs: source.position_secs(),
-            new_tokens: merger.take_stable(offset),
+            new_tokens: merger.take_stable(next_offset),
             total_tokens,
             done: false,
         })?;
@@ -290,13 +332,11 @@ pub(crate) fn transcribe_source(
         if chunk.len() < window.chunk {
             break;
         }
-        offset += window.advance;
-        if window.advance < chunk.len() {
-            leftover = chunk[window.advance..].to_vec();
-        }
+        offset = next_offset;
+        leftover = chunk.split_off(window.advance);
     }
 
-    let total_tokens = merger.tokens.len();
+    let total_tokens = merger.total_tokens();
     on_progress(ChunkProgress {
         processed_secs: source.position_secs(),
         new_tokens: merger.take_rest(),
@@ -501,58 +541,41 @@ mod tests {
     }
 
     #[test]
-    fn source_decodes_overlap_tail_at_exact_boundary() {
-        let mut source = VecSource {
-            data: ramp(5 * SR),
-            pos: 0,
-        };
-        let mut windows = Vec::new();
-        let c = Chunking::new(3.0, 1.0).unwrap();
-        run_source(
-            &mut source,
-            c,
-            |s| {
-                windows.push((s[0] as usize, s.len()));
-                fake_generate(s)
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(windows, vec![(0, 300), (200, 300), (400, 100)]);
-    }
-
-    #[test]
-    fn source_tail_changes_merged_result() {
-        // The overlap-only tail disagrees with the previous window about its
-        // one token. With too few overlap tokens to align, the merge cuts at
-        // the midpoint of the overlap and drops that token. The slice path
-        // never decodes this tail and keeps it.
-        let mut source = VecSource {
-            data: ramp(5 * SR),
-            pos: 0,
-        };
-        let c = Chunking::new(3.0, 1.0).unwrap();
-        let result = run_source(
-            &mut source,
-            c,
-            |s| {
-                let mut r = fake_generate(s)?;
-                if s[0] as usize == 4 * SR {
-                    for sentence in r.sentences.iter_mut() {
-                        for t in sentence.tokens.iter_mut() {
-                            t.id = 99;
+    fn source_stops_at_exact_boundary() {
+        // 5 s = chunk + 1·advance: the window [2,5) reaches the end, so the
+        // overlap-only tail [4,5) must not be decoded. The tail would
+        // disagree with the previous window, so decoding it would change
+        // the merged tokens.
+        for (overlap, expected) in [(1.0, vec![0, 200]), (0.0, vec![0, 300])] {
+            let c = Chunking::new(3.0, overlap).unwrap();
+            let len = if overlap > 0.0 { 5 * SR } else { 6 * SR };
+            let mut source = VecSource {
+                data: ramp(len),
+                pos: 0,
+            };
+            let mut windows = Vec::new();
+            let result = run_source(
+                &mut source,
+                c,
+                |s| {
+                    windows.push(s[0] as usize);
+                    let mut r = fake_generate(s)?;
+                    if s.len() < 3 * SR {
+                        for sentence in r.sentences.iter_mut() {
+                            for t in sentence.tokens.iter_mut() {
+                                t.id = 99;
+                            }
                         }
                     }
-                }
-                Ok(r)
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(ids(&result), vec![0, 1, 2, 3]);
-
-        let sliced = run_slice(&ramp(5 * SR), c, fake_generate).unwrap();
-        assert_eq!(ids(&sliced), vec![0, 1, 2, 3, 4]);
+                    Ok(r)
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(windows, expected);
+            let sliced = run_slice(&ramp(len), c, fake_generate).unwrap();
+            assert_eq!(ids(&result), ids(&sliced));
+        }
     }
 
     #[test]
@@ -638,15 +661,98 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    /// Runs `transcribe_source` over `secs` seconds with 3 s windows and a
+    /// 1 s overlap, where the window starting at second `k` returns
+    /// `windows[k / 2]`, with start times relative to the window. Returns
+    /// the joined progressive tokens and the result's tokens, as ids.
+    fn run_scripted(secs: usize, windows: &[Vec<(usize, f64, f64)>]) -> (Vec<usize>, Vec<usize>) {
+        let mut source = VecSource {
+            data: ramp(secs * SR),
+            pos: 0,
+        };
+        let mut seen = Vec::new();
+        let result = run_source(
+            &mut source,
+            Chunking::new(3.0, 1.0).unwrap(),
+            |s| {
+                let tokens: Vec<AlignedToken> = windows[s[0] as usize / (2 * SR)]
+                    .iter()
+                    .map(|&(id, start, end)| {
+                        AlignedToken::new(id, format!(" t{id}"), start, end - start, 1.0)
+                    })
+                    .collect();
+                Ok(AlignedResult::new(
+                    String::new(),
+                    vec![AlignedSentence::new(String::new(), tokens)],
+                ))
+            },
+            |p| {
+                seen.extend(p.new_tokens.iter().map(|t| t.id));
+                Ok(())
+            },
+        )
+        .unwrap();
+        (seen, ids(&result))
+    }
+
+    #[test]
+    fn progress_keeps_reported_token_the_merge_drops() {
+        // Window [0,3) reports 1 and 2 before the 2 s boundary. Window [2,5)
+        // has too few overlap tokens to align, so the merge cuts at 2.04 s
+        // and drops the reported token 2. The result keeps it.
+        let (seen, result) = run_scripted(
+            5,
+            &[
+                vec![(1, 0.5, 0.6), (2, 1.99, 2.08)],
+                vec![(3, 0.0, 0.02), (4, 0.1, 0.11)],
+            ],
+        );
+        assert_eq!(result, vec![1, 2, 4]);
+        assert_eq!(seen, result);
+    }
+
+    #[test]
+    fn progress_keeps_reported_tokens_the_merge_replaces() {
+        // Window [0,3) reports 1 and 2. Window [2,5) repeats 1 and then
+        // inserts 9 before its copy of 2, so the merge continues with that
+        // window's tokens after 1. The reported 2 stays, and the new tokens
+        // follow it.
+        let (seen, result) = run_scripted(
+            5,
+            &[
+                vec![(1, 1.6, 1.7), (2, 1.9, 2.05)],
+                vec![(1, 0.0, 0.05), (9, 0.1, 0.15), (2, 0.2, 0.25)],
+            ],
+        );
+        assert_eq!(result, vec![1, 2, 9, 2]);
+        assert_eq!(seen, result);
+    }
+
+    #[test]
+    fn progress_matches_result_when_merge_reorders_tokens() {
+        // The merge keeps 1 from window [0,3) at 2.32 s, then continues with
+        // 9 from window [2,5) at 2.08 s, out of time order. The result's
+        // sentence lists 9 first, so the progressive output must too.
+        let (seen, result) = run_scripted(
+            5,
+            &[
+                vec![(1, 2.32, 2.4), (5, 2.8, 2.9)],
+                vec![(1, 0.0, 0.05), (9, 0.08, 0.1)],
+            ],
+        );
+        assert_eq!(result, vec![9, 1]);
+        assert_eq!(seen, result);
+    }
+
     #[test]
     fn stable_tokens_stop_at_next_overlap() {
         let window = Chunking::new(3.0, 1.0).unwrap().window(SR, HOP).unwrap();
         let mut merger = ChunkMerger::new(window);
         merger.push(0, fake_generate(&ramp(3 * SR)).unwrap());
         // Window [0,3) with overlap 1 s: tokens at 0 s and 1 s are final.
-        let stable: Vec<usize> = merger.take_stable(0).iter().map(|t| t.id).collect();
+        let stable: Vec<usize> = merger.take_stable(2 * SR).iter().map(|t| t.id).collect();
         assert_eq!(stable, vec![0, 1]);
-        assert!(merger.take_stable(0).is_empty());
+        assert!(merger.take_stable(2 * SR).is_empty());
         let rest: Vec<usize> = merger.take_rest().iter().map(|t| t.id).collect();
         assert_eq!(rest, vec![2]);
     }
