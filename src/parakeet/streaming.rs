@@ -40,13 +40,16 @@ pub enum StreamingAttention {
 ///
 /// Feed audio with [`add_audio`](Self::add_audio), read the current text
 /// with [`result`](Self::result), and call [`finalize`](Self::finalize) at
-/// the end of the stream. The model is not modified.
+/// the end of the stream to decode the rest and get the final transcript.
+/// `finalize` consumes the session. The model is not modified.
 #[derive(Debug)]
 pub struct StreamingParakeet<'a> {
     model: &'a ParakeetModel,
     cache: Vec<RotatingConformerCache>,
     /// Raw audio samples pending hop-alignment.
     audio_buffer: Vec<f32>,
+    /// Samples passed to `add_audio` so far.
+    received: usize,
     /// Raw audio samples for the carryover mel region (re-encoded with new context).
     audio_carryover: Vec<f32>,
     /// Leading mel frames of the next chunk that come from `audio_carryover`
@@ -93,6 +96,7 @@ impl<'a> StreamingParakeet<'a> {
             model,
             cache,
             audio_buffer: Vec::new(),
+            received: 0,
             audio_carryover: Vec::new(),
             carryover_skip: 0,
             state: DecoderState::default(),
@@ -106,7 +110,8 @@ impl<'a> StreamingParakeet<'a> {
     }
 
     /// Appends `audio` to the stream and decodes as much of it as fills
-    /// whole encoder frames. The rest waits for the next call.
+    /// whole encoder frames. The rest waits for the next call, or for
+    /// [`finalize`](Self::finalize).
     ///
     /// `audio` must be mono `f32` samples at the model's
     /// [`sample_rate`](ParakeetModel::sample_rate), continuing the samples
@@ -115,12 +120,55 @@ impl<'a> StreamingParakeet<'a> {
     /// Audio at another rate gives a wrong transcript without an error.
     pub fn add_audio(&mut self, audio: &[f32]) -> Result<()> {
         self.audio_buffer.extend_from_slice(audio);
+        self.received = self.received.saturating_add(audio.len());
+        self.decode_pending(Pending::KeepLookahead)
+    }
+
+    /// The transcript so far: the finalized tokens followed by the current
+    /// draft.
+    pub fn result(&self) -> AlignedResult {
+        let mut tokens = self.finalized_tokens.clone();
+        tokens.extend(self.draft_tokens.clone());
+        sentences_to_result(&tokens_to_sentences(
+            &tokens,
+            &self.decoding_config.sentence,
+        ))
+    }
+
+    /// Ends the stream and returns the final transcript.
+    ///
+    /// Decodes all pending audio: the samples that don't fill a hop, the
+    /// mel frames that don't fill an encoder frame, and the lookahead
+    /// frames, which are encoded again with the rest of the audio and
+    /// decoded as final instead of keeping their draft tokens.
+    ///
+    /// A stream with less than one hop of audio in total, including an
+    /// empty stream, gives an empty result without running the model, as
+    /// [`ParakeetModel::transcribe`] does for such a file.
+    pub fn finalize(mut self) -> Result<AlignedResult> {
+        if self.received >= self.model.preprocessor.hop_length() {
+            self.decode_pending(Pending::Flush)?;
+        }
+        Ok(self.result())
+    }
+
+    pub fn finalized_count(&self) -> usize {
+        self.finalized_tokens.len()
+    }
+
+    fn decode_pending(&mut self, pending: Pending) -> Result<()> {
         let pre = &self.model.preprocessor;
         let subsampling = self.model.subsampling_factor;
+        let flush = pending == Pending::Flush;
 
         let hop = pre.hop_length();
-        let usable = self.audio_buffer.len() / hop * hop;
-        if usable == 0 {
+        let usable = if flush {
+            self.audio_buffer.len()
+        } else {
+            self.audio_buffer.len() / hop * hop
+        };
+        // A flush still has the carried-over lookahead and leftover frames.
+        if usable == 0 && (!flush || self.audio_carryover.is_empty()) {
             return Ok(());
         }
 
@@ -135,7 +183,13 @@ impl<'a> StreamingParakeet<'a> {
         let skip = self.carryover_skip.min(mel.dims3()?.1);
         let mel = mel.narrow(1, skip, mel.dims3()?.1 - skip)?;
         let total_mel = mel.dims3()?.1;
-        let usable_mel = (total_mel / subsampling) * subsampling;
+        // At the end of the stream the last, partial encoder frame is
+        // encoded too, as offline decoding does.
+        let usable_mel = if flush {
+            total_mel
+        } else {
+            (total_mel / subsampling) * subsampling
+        };
         if usable_mel == 0 {
             self.audio_carryover = full_audio;
             return Ok(());
@@ -154,19 +208,25 @@ impl<'a> StreamingParakeet<'a> {
             return Ok(());
         }
 
-        let leftover_mel = total_mel - length * subsampling;
-        let drop = self.lookahead.min(length);
-        let keep_mel = drop * subsampling + leftover_mel;
+        let drop = if flush {
+            0
+        } else {
+            let drop = self.lookahead.min(length);
+            let leftover_mel = total_mel - length * subsampling;
+            let keep_mel = drop * subsampling + leftover_mel;
 
-        // Re-encode the last `keep_mel` frames next time. Mel frame `t` of
-        // `full_audio` reads samples from `t * hop - n_fft / 2`, so keep
-        // enough whole hops before the first kept frame for it to see real
-        // audio instead of padding, and skip those frames next time. Whole
-        // hops keep the recomputed frames on the same sample grid.
-        let first_kept = skip + total_mel - keep_mel;
-        let start_frame = first_kept.saturating_sub((pre.n_fft() / 2).div_ceil(hop));
-        self.audio_carryover = full_audio[start_frame * hop..].to_vec();
-        self.carryover_skip = first_kept - start_frame;
+            // Re-encode the last `keep_mel` frames next time. Mel frame `t`
+            // of `full_audio` reads samples from `t * hop - n_fft / 2`, so
+            // keep enough whole hops before the first kept frame for it to
+            // see real audio instead of padding, and skip those frames next
+            // time. Whole hops keep the recomputed frames on the same sample
+            // grid.
+            let first_kept = skip + total_mel - keep_mel;
+            let start_frame = first_kept.saturating_sub((pre.n_fft() / 2).div_ceil(hop));
+            self.audio_carryover = full_audio[start_frame * hop..].to_vec();
+            self.carryover_skip = first_kept - start_frame;
+            drop
+        };
 
         let finalized_length = length - drop;
         let draft_length = features.dims3()?.1 - finalized_length;
@@ -201,24 +261,17 @@ impl<'a> StreamingParakeet<'a> {
         self.draft_tokens = draft;
         Ok(())
     }
+}
 
-    pub fn result(&self) -> AlignedResult {
-        let mut tokens = self.finalized_tokens.clone();
-        tokens.extend(self.draft_tokens.clone());
-        sentences_to_result(&tokens_to_sentences(
-            &tokens,
-            &self.decoding_config.sentence,
-        ))
-    }
-
-    /// Signal end of audio stream. Promotes all remaining draft tokens to finalized.
-    pub fn finalize(&mut self) {
-        self.finalized_tokens.append(&mut self.draft_tokens);
-    }
-
-    pub fn finalized_count(&self) -> usize {
-        self.finalized_tokens.len()
-    }
+/// What [`StreamingParakeet::decode_pending`] does with the end of the
+/// buffered audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    /// Leave the samples and mel frames that don't fill an encoder frame
+    /// for later, and decode the lookahead frames as a draft.
+    KeepLookahead,
+    /// The stream has ended: decode everything as final.
+    Flush,
 }
 
 fn shift_tokens(tokens: &mut [AlignedToken], secs: f64) {
