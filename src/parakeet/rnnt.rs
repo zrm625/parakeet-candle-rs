@@ -17,9 +17,18 @@ pub(crate) struct PredictNetworkArgs {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct JointNetworkArgs {
     pub(crate) joint_hidden: usize,
-    pub(crate) activation: String,
+    pub(crate) activation: JointActivation,
     pub(crate) encoder_hidden: usize,
     pub(crate) pred_hidden: usize,
+}
+
+/// The joint network's hidden activation, as NeMo names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum JointActivation {
+    Relu,
+    Sigmoid,
+    Tanh,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -341,7 +350,7 @@ impl PredictNetwork {
 pub(crate) struct JointNetwork {
     pred: Linear,
     enc: Linear,
-    activation: String,
+    activation: JointActivation,
     out: Linear,
 }
 
@@ -366,7 +375,7 @@ impl JointNetwork {
         Ok(Self {
             pred,
             enc,
-            activation: args.jointnet.activation.clone(),
+            activation: args.jointnet.activation,
             out,
         })
     }
@@ -377,10 +386,10 @@ impl JointNetwork {
         let enc = enc.unsqueeze(2)?;
         let pred = pred.unsqueeze(1)?;
         let mut x = enc.broadcast_add(&pred)?;
-        x = match self.activation.as_str() {
-            "relu" => x.relu()?,
-            "sigmoid" => candle_nn::ops::sigmoid(&x)?,
-            _ => x.tanh()?,
+        x = match self.activation {
+            JointActivation::Relu => x.relu()?,
+            JointActivation::Sigmoid => candle_nn::ops::sigmoid(&x)?,
+            JointActivation::Tanh => x.tanh()?,
         };
         self.out.forward(&x)
     }
@@ -447,5 +456,36 @@ impl Decoder for RnntDecoder {
         }
 
         Ok((hypothesis, state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jointnet(activation: &str) -> serde_json::Result<JointNetworkArgs> {
+        serde_json::from_value(serde_json::json!({
+            "joint_hidden": 640,
+            "activation": activation,
+            "encoder_hidden": 1024,
+            "pred_hidden": 640,
+        }))
+    }
+
+    #[test]
+    fn joint_activation_parses_known_names() {
+        for (name, activation) in [
+            ("relu", JointActivation::Relu),
+            ("sigmoid", JointActivation::Sigmoid),
+            ("tanh", JointActivation::Tanh),
+        ] {
+            assert_eq!(jointnet(name).unwrap().activation, activation);
+        }
+    }
+
+    #[test]
+    fn joint_activation_rejects_unknown_names() {
+        let err = jointnet("rleu").unwrap_err().to_string();
+        assert!(err.contains("unknown variant"), "{err}");
     }
 }

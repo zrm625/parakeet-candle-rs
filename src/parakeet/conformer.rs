@@ -15,7 +15,7 @@ pub(crate) struct ConformerArgs {
     pub(crate) d_model: usize,
     pub(crate) n_heads: usize,
     pub(crate) ff_expansion_factor: usize,
-    pub(crate) subsampling_factor: usize,
+    pub(crate) subsampling_factor: SubsamplingFactor,
     pub(crate) self_attention_model: String,
     pub(crate) subsampling: String,
     pub(crate) conv_kernel_size: usize,
@@ -33,6 +33,41 @@ pub(crate) struct ConformerArgs {
 
 fn default_true() -> bool {
     true
+}
+
+/// How many mel frames make one encoder frame: 1, or a power of two built
+/// from that many stride-2 convolutions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "usize")]
+pub(crate) struct SubsamplingFactor {
+    /// Number of stride-2 stages; the factor is `2^stages`.
+    stages: u32,
+}
+
+impl SubsamplingFactor {
+    pub(crate) fn get(self) -> usize {
+        1 << self.stages
+    }
+
+    fn stages(self) -> usize {
+        self.stages as usize
+    }
+}
+
+impl TryFrom<usize> for SubsamplingFactor {
+    type Error = String;
+
+    fn try_from(factor: usize) -> std::result::Result<Self, String> {
+        if factor.is_power_of_two() {
+            Ok(Self {
+                stages: factor.trailing_zeros(),
+            })
+        } else {
+            Err(format!(
+                "subsampling_factor must be 1 or a power of two, got {factor}"
+            ))
+        }
+    }
 }
 
 // Treat any load error as a missing tensor so callers can try a fallback.
@@ -200,15 +235,21 @@ impl SelfAttentionKind {
     pub(crate) fn from_config(name: &str, att_context_size: Option<&[i64]>) -> Result<Self> {
         match name {
             "rel_pos" => Ok(Self::RelPos { local: None }),
-            "rel_pos_local_attn" => Ok(Self::RelPos {
-                local: att_context_size.and_then(|v| match v {
-                    &[left, right] if left >= 0 && right >= 0 => Some(LocalContext {
-                        left: left as usize,
-                        right: right as usize,
-                    }),
-                    _ => None,
-                }),
-            }),
+            "rel_pos_local_attn" => match att_context_size {
+                // NeMo also requires a window wider than the query frame.
+                Some(&[left, right]) if left >= 0 && right >= 0 && left.max(right) > 0 => {
+                    Ok(Self::RelPos {
+                        local: Some(LocalContext {
+                            left: left as usize,
+                            right: right as usize,
+                        }),
+                    })
+                }
+                other => Err(candle::Error::Msg(format!(
+                    "rel_pos_local_attn needs att_context_size [left, right] with both \
+                     non-negative and at least one positive, got {other:?}"
+                ))),
+            },
             "abs_pos" => Ok(Self::Absolute),
             other => Err(candle::Error::Msg(format!(
                 "unsupported self_attention_model {other:?}; expected rel_pos, rel_pos_local_attn or abs_pos"
@@ -422,7 +463,7 @@ impl DwStridingSubsampling {
             vb.get((channels,), primary)
         }
 
-        let sampling_num = (args.subsampling_factor as f64).log2() as usize;
+        let sampling_num = args.subsampling_factor.stages();
         let stride = 2;
         let kernel_size = 3;
         let padding = (kernel_size - 1) / 2;
@@ -552,6 +593,7 @@ enum PreEncode {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Conformer {
+    d_model: usize,
     pos_enc: Option<RelPositionalEncoding>,
     pre_encode: PreEncode,
     layers: Vec<ConformerBlock>,
@@ -574,7 +616,7 @@ impl Conformer {
             SelfAttentionKind::Absolute => None,
         };
 
-        let pre_encode = if args.subsampling_factor > 1 {
+        let pre_encode = if args.subsampling_factor.stages() > 0 {
             if args.subsampling == "dw_striding" && !args.causal_downsampling {
                 PreEncode::Subsampling(DwStridingSubsampling::load(&args, vb.pp("pre_encode"))?)
             } else {
@@ -600,6 +642,7 @@ impl Conformer {
         }
 
         Ok(Self {
+            d_model: args.d_model,
             pos_enc,
             pre_encode,
             layers,
@@ -611,6 +654,8 @@ impl Conformer {
     }
 
     /// Encodes a whole (B, T, F) log-mel batch with the configured attention.
+    /// A batch with no frames gives `(B, 0, d_model)` features and zero
+    /// lengths.
     pub(crate) fn forward(&mut self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         self.forward_inner::<ConformerCache>(x, None, None)
     }
@@ -633,6 +678,13 @@ impl Conformer {
         local_override: Option<LocalContext>,
     ) -> Result<(Tensor, Tensor)> {
         let (b, t, _) = x.dims3()?;
+        if t == 0 {
+            // No frames to encode: an empty result, and the cache untouched.
+            return Ok((
+                Tensor::zeros((b, 0, self.d_model), x.dtype(), x.device())?,
+                Tensor::zeros((b,), DType::I64, x.device())?,
+            ));
+        }
         let lengths = Tensor::from_vec(vec![t as i64; b], (b,), x.device())?;
 
         let (mut x, out_lengths) = match &self.pre_encode {
@@ -688,19 +740,29 @@ mod tests {
     }
 
     #[test]
-    fn attention_kind_ignores_invalid_local_context() {
+    fn attention_kind_rejects_invalid_local_context() {
         for ctx in [
             None,
-            Some(&[-1i64, 1][..]),
+            Some(&[-1i64, -1][..]),
+            Some(&[-1, 1][..]),
+            Some(&[0, 0][..]),
             Some(&[1][..]),
             Some(&[1, 2, 3][..]),
         ] {
-            assert_eq!(
-                SelfAttentionKind::from_config("rel_pos_local_attn", ctx).unwrap(),
-                SelfAttentionKind::RelPos { local: None },
-                "{ctx:?}"
-            );
+            let err = SelfAttentionKind::from_config("rel_pos_local_attn", ctx)
+                .expect_err(&format!("{ctx:?} should fail"));
+            assert!(err.to_string().contains("att_context_size"), "{err}");
         }
+    }
+
+    /// `att_context_size` only matters for local attention; real global
+    /// configs carry `[-1, -1]`.
+    #[test]
+    fn attention_kind_ignores_context_for_global_attention() {
+        assert_eq!(
+            SelfAttentionKind::from_config("rel_pos", Some(&[-1, -1])).unwrap(),
+            SelfAttentionKind::RelPos { local: None }
+        );
     }
 
     #[test]
@@ -720,5 +782,65 @@ mod tests {
             .unwrap();
         let inf = f32::NEG_INFINITY;
         assert_eq!(m, vec![inf, 0.0, 0.0, inf, inf, inf, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn subsampling_factor_accepts_one_and_powers_of_two() {
+        for (factor, stages) in [(1, 0), (2, 1), (4, 2), (8, 3), (16, 4)] {
+            let parsed = SubsamplingFactor::try_from(factor).unwrap();
+            assert_eq!(parsed.stages(), stages);
+            assert_eq!(parsed.get(), factor);
+        }
+    }
+
+    #[test]
+    fn subsampling_factor_rejects_others() {
+        for factor in [0, 3, 6, 12] {
+            let err = SubsamplingFactor::try_from(factor).expect_err(&format!("{factor}"));
+            assert!(err.contains("subsampling_factor"), "{err}");
+        }
+        let json = serde_json::json!(3);
+        assert!(serde_json::from_value::<SubsamplingFactor>(json).is_err());
+    }
+
+    fn tiny_encoder(subsampling_factor: usize) -> Conformer {
+        let args: ConformerArgs = serde_json::from_value(serde_json::json!({
+            "feat_in": 16,
+            "n_layers": 1,
+            "d_model": 8,
+            "n_heads": 2,
+            "ff_expansion_factor": 2,
+            "subsampling_factor": subsampling_factor,
+            "self_attention_model": "rel_pos",
+            "subsampling": "dw_striding",
+            "conv_kernel_size": 3,
+            "subsampling_conv_channels": 4,
+            "pos_emb_max_len": 64,
+        }))
+        .unwrap();
+        let vb = VarBuilder::zeros(DType::F32, &candle::Device::Cpu);
+        Conformer::load(args, vb).unwrap()
+    }
+
+    #[test]
+    fn encoder_returns_empty_result_for_zero_frames() {
+        for factor in [1, 8] {
+            let mut encoder = tiny_encoder(factor);
+            let mel = Tensor::zeros((2, 0, 16), DType::F32, &candle::Device::Cpu).unwrap();
+            let (features, lengths) = encoder.forward(&mel).unwrap();
+            assert_eq!(features.dims3().unwrap(), (2, 0, 8), "factor {factor}");
+            assert_eq!(lengths.to_vec1::<i64>().unwrap(), vec![0, 0]);
+        }
+    }
+
+    #[test]
+    fn encoder_subsamples_by_the_configured_factor() {
+        for (factor, frames) in [(1, 16), (2, 8), (4, 4), (8, 2)] {
+            let mut encoder = tiny_encoder(factor);
+            let mel = Tensor::zeros((1, 16, 16), DType::F32, &candle::Device::Cpu).unwrap();
+            let (features, lengths) = encoder.forward(&mel).unwrap();
+            assert_eq!(features.dims3().unwrap(), (1, frames, 8), "factor {factor}");
+            assert_eq!(lengths.to_vec1::<i64>().unwrap(), vec![frames as i64]);
+        }
     }
 }
