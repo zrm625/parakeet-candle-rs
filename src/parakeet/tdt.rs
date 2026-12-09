@@ -216,9 +216,9 @@ impl Decoder for TdtDecoder {
         config: &DecodingConfig,
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
         match &config.decoding {
-            Decoding::Greedy(_) => self.decode_greedy(features, state, config),
+            Decoding::Greedy(_) => self.decode_greedy(features, state),
             Decoding::Beam(beam) => {
-                let best = self.beam_search(features, state, beam, config)?;
+                let best = self.beam_search(features, state, beam)?;
                 Ok((best.tokens, best.state))
             }
         }
@@ -230,7 +230,6 @@ impl TdtDecoder {
         &self,
         feature: &Tensor,
         state: &DecoderState,
-        config: &DecodingConfig,
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
         let length = feature.dim(1)?;
         let tr = self.time_ratio;
@@ -278,11 +277,9 @@ impl TdtDecoder {
                 new_symbols = 0;
             }
             step = step.saturating_add(advance);
-            if config.debug_decode {
-                eprintln!(
-                    "debug: step={step_before} token_id={pred_token} blank={is_blank} duration={duration} step_advance={advance} forced_advance={forced_advance}"
-                );
-            }
+            log::trace!(
+                "step={step_before} token_id={pred_token} blank={is_blank} duration={duration} step_advance={advance} forced_advance={forced_advance}"
+            );
         }
 
         Ok((hypothesis, state))
@@ -294,7 +291,6 @@ impl TdtDecoder {
         feature: &Tensor,
         state: &DecoderState,
         beam: &Beam,
-        config: &DecodingConfig,
     ) -> Result<Hypothesis> {
         let length = feature.dim(1)?;
         let beam_size = beam.beam_size.get();
@@ -314,12 +310,11 @@ impl TdtDecoder {
             tokens: Vec::new(),
         }];
 
-        if config.debug_decode {
-            eprintln!(
-                "debug: beam search length={length} beam_size={} patience={:.1}",
-                beam.beam_size, beam.patience
-            );
-        }
+        log::debug!(
+            "beam search length={length} beam_size={} patience={:.1}",
+            beam.beam_size,
+            beam.patience
+        );
 
         // parakeet-mlx stops once `max_candidates` hypotheses have finished,
         // then may return an active one. This search also continues while an
@@ -468,13 +463,11 @@ impl TdtDecoder {
                 "internal error: beam search ended without a finished hypothesis".to_string(),
             ));
         };
-        if config.debug_decode {
-            eprintln!(
-                "debug: beam best score={:.4} tokens={}",
-                best.score,
-                best.tokens.len()
-            );
-        }
+        log::debug!(
+            "beam best score={:.4} tokens={}",
+            best.score,
+            best.tokens.len()
+        );
         Ok(best)
     }
 }
@@ -518,6 +511,64 @@ mod tests {
         finishes(move || decoder.decode(&test_features(frames), &DecoderState::default(), &config))
             .unwrap()
             .0
+    }
+
+    /// Returns the log records this thread emits while running `f`.
+    fn captured_logs(f: impl FnOnce()) -> Vec<(log::Level, String)> {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static RECORDS: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
+        }
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                RECORDS.with_borrow_mut(|r| r.push((record.level(), record.args().to_string())));
+            }
+            fn flush(&self) {}
+        }
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            log::set_logger(&Capture).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        RECORDS.with_borrow_mut(Vec::clear);
+        f();
+        RECORDS.with_borrow_mut(std::mem::take)
+    }
+
+    #[test]
+    fn decoding_logs_through_the_log_crate() {
+        // Decoders used to print to stderr when `debug_decode` was set. The
+        // capture is per thread, so decode on this one.
+        let logs = |decoding| {
+            let config = DecodingConfig {
+                decoding,
+                ..DecodingConfig::default()
+            };
+            captured_logs(|| {
+                decoder(0, 1, 3)
+                    .decode(&test_features(2), &DecoderState::default(), &config)
+                    .unwrap();
+            })
+        };
+
+        let greedy = logs(Decoding::Greedy(Greedy));
+        assert_eq!(greedy.len(), 2, "{greedy:?}");
+        assert!(greedy.iter().all(|(level, _)| *level == log::Level::Trace));
+        assert!(greedy[0].1.starts_with("step=0 token_id=0"), "{greedy:?}");
+
+        let beam = logs(Decoding::Beam(Beam::new(2).unwrap()));
+        let messages: Vec<&str> = beam.iter().map(|(_, m)| m.as_str()).collect();
+        assert!(beam.iter().all(|(level, _)| *level == log::Level::Debug));
+        assert!(
+            messages[0].starts_with("beam search length=2 beam_size=2"),
+            "{messages:?}"
+        );
+        assert!(messages[1].starts_with("beam best score="), "{messages:?}");
     }
 
     #[test]
@@ -599,7 +650,6 @@ mod tests {
                 &test_features(1),
                 &DecoderState::default(),
                 &Beam::new(2).unwrap(),
-                &DecodingConfig::default(),
             )
         })
         .unwrap()

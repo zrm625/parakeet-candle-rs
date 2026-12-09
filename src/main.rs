@@ -48,12 +48,13 @@ struct Args {
     input: PathBuf,
 
     /// Chunk duration in seconds for long audio. Must be longer than --overlap-duration.
-    #[arg(long, value_parser = parse_positive_secs)]
+    #[arg(long)]
     chunk_duration: Option<f64>,
 
-    /// Overlap duration in seconds when chunking. Must be shorter than --chunk-duration.
-    #[arg(long, default_value_t = 15.0, value_parser = parse_non_negative_secs)]
-    overlap_duration: f64,
+    /// Overlap duration in seconds when chunking [default: 15]. Must be shorter
+    /// than --chunk-duration, and needs it unless --stream is set.
+    #[arg(long)]
+    overlap_duration: Option<f64>,
 
     /// Decode with a beam of this many hypotheses (at least 1). Only TDT and
     /// TDT-CTC models support beam search.
@@ -83,26 +84,15 @@ struct Args {
     stream_chunk_secs: f64,
 }
 
-fn parse_secs(s: &str) -> Result<f64, String> {
-    let secs: f64 = s.parse().map_err(|e| format!("{e}"))?;
-    if !secs.is_finite() {
-        return Err(format!("expected a finite number of seconds, got {s}"));
-    }
-    Ok(secs)
-}
+/// The overlap for `--chunk-duration` when `--overlap-duration` is not set.
+const DEFAULT_OVERLAP_SECS: f64 = 15.0;
 
 fn parse_positive_secs(s: &str) -> Result<f64, String> {
-    let secs = parse_secs(s)?;
-    if secs <= 0.0 {
-        return Err(format!("must be greater than 0, got {s}"));
-    }
-    Ok(secs)
-}
-
-fn parse_non_negative_secs(s: &str) -> Result<f64, String> {
-    let secs = parse_secs(s)?;
-    if secs < 0.0 {
-        return Err(format!("must not be negative, got {s}"));
+    let secs: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(format!(
+            "expected a finite number of seconds greater than 0, got {s}"
+        ));
     }
     Ok(secs)
 }
@@ -122,14 +112,82 @@ fn validate_beam(architecture: Architecture, beam: Option<&Beam>) -> Result<(), 
     }
 }
 
-/// Rejects a chunk/overlap pair that would never advance through the audio.
-fn validate_chunking(chunk_duration: Option<f64>, overlap_duration: f64) -> Result<(), String> {
-    match chunk_duration {
-        Some(chunk) if overlap_duration >= chunk => Err(format!(
-            "--overlap-duration ({overlap_duration}s) must be shorter than --chunk-duration ({chunk}s)"
-        )),
-        _ => Ok(()),
+/// How the CLI reads and decodes the input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    /// Load and decode the whole file at once.
+    Whole,
+    /// Load the whole file and decode it in overlapping windows.
+    Chunked(Chunking),
+    /// Read the file incrementally and decode it in overlapping windows.
+    Stream(Chunking),
+}
+
+impl Mode {
+    /// Builds the validated mode from the chunking options.
+    fn from_args(args: &Args) -> Result<Self, clap::Error> {
+        let invalid = |e: candle::Error| {
+            Args::command().error(clap::error::ErrorKind::ValueValidation, e.to_string())
+        };
+        match (args.stream, args.chunk_duration, args.overlap_duration) {
+            // `--stream` conflicts with `--chunk-duration`, and its help says
+            // --overlap-duration does not apply.
+            (true, _, _) => {
+                let (chunk, overlap) = stream_window(args.stream_chunk_secs);
+                Chunking::new(chunk, overlap)
+                    .map(Mode::Stream)
+                    .map_err(invalid)
+            }
+            (false, Some(chunk), overlap) => {
+                Chunking::new(chunk, overlap.unwrap_or(DEFAULT_OVERLAP_SECS))
+                    .map(Mode::Chunked)
+                    .map_err(invalid)
+            }
+            (false, None, Some(_)) => Err(Args::command().error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--overlap-duration needs --chunk-duration",
+            )),
+            (false, None, None) => Ok(Mode::Whole),
+        }
     }
+}
+
+/// Parses the command line and validates the chunking options.
+fn parse_cli<I, T>(argv: I) -> Result<(Args, Mode), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args = Args::try_parse_from(argv)?;
+    let mode = Mode::from_args(&args)?;
+    Ok((args, mode))
+}
+
+/// Prints this crate's log records to stderr, timed from `start`.
+///
+/// The library logs decoder internals through the `log` crate; `--debug`
+/// installs this logger so that they stay visible. Records from
+/// dependencies such as `hf-hub` are dropped.
+struct StderrLogger {
+    start: Instant,
+}
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.target().starts_with(env!("CARGO_CRATE_NAME"))
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!(
+                "[{:>6.3}s] {}",
+                self.start.elapsed().as_secs_f64(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 /// Returns `(chunk, overlap)` in seconds for `--stream`.
@@ -313,13 +371,12 @@ fn print_progressive(
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    if let Err(msg) = validate_chunking(args.chunk_duration, args.overlap_duration) {
-        Args::command()
-            .error(clap::error::ErrorKind::ArgumentConflict, msg)
-            .exit();
-    }
+    let (args, mode) = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     let t0 = Instant::now();
+    if args.debug {
+        log::set_boxed_logger(Box::new(StderrLogger { start: t0 }))?;
+        log::set_max_level(log::LevelFilter::Trace);
+    }
 
     let device = device(args.cpu)?;
     if args.debug {
@@ -378,7 +435,6 @@ fn main() -> Result<()> {
             .exit();
     }
     let decoding_config = DecodingConfig {
-        debug_decode: args.debug,
         decoding: match &args.beam {
             Some(beam) => Decoding::Beam(beam.clone()),
             None => Decoding::Greedy(Greedy),
@@ -386,11 +442,12 @@ fn main() -> Result<()> {
         ..DecodingConfig::default()
     };
 
-    if args.debug {
+    // The other modes exist to avoid encoding the whole file at once.
+    if args.debug && mode == Mode::Whole {
         print_debug_features(&model, &args.input)?;
     }
 
-    if !args.stream
+    if !matches!(mode, Mode::Stream(_))
         && let Ok(meta) = std::fs::metadata(&args.input)
     {
         let size_mb = meta.len() as f64 / 1_048_576.0;
@@ -405,38 +462,42 @@ fn main() -> Result<()> {
     if args.debug {
         debug_log!(t0, "starting transcription of {}", args.input.display());
     }
-    let result = if args.stream {
-        if args.debug {
-            debug_log!(t0, "streaming mode: chunk={:.1}s", args.stream_chunk_secs);
+    let result = match mode {
+        Mode::Stream(chunking) => {
+            if args.debug {
+                debug_log!(
+                    t0,
+                    "streaming mode: chunk={:.1}s overlap={:.1}s",
+                    chunking.chunk_secs(),
+                    chunking.overlap_secs()
+                );
+            }
+            let progressive = matches!(args.format, OutputFormat::Text) && !args.timestamps;
+            let mut stdout = std::io::stdout();
+            model.transcribe_file_streaming(
+                &args.input,
+                &decoding_config,
+                chunking,
+                |progress| {
+                    if progressive {
+                        print_progressive(&progress, &mut stdout).map_err(candle::Error::wrap)?;
+                    }
+                    if args.debug && !progress.done {
+                        debug_log!(
+                            t0,
+                            "streamed {:.1}s, tokens={}",
+                            progress.processed_secs,
+                            progress.total_tokens
+                        );
+                    }
+                    Ok(())
+                },
+            )?
         }
-        let (chunk, overlap) = stream_window(args.stream_chunk_secs);
-        let progressive = matches!(args.format, OutputFormat::Text) && !args.timestamps;
-        let mut stdout = std::io::stdout();
-        model.transcribe_file_streaming(
-            &args.input,
-            &decoding_config,
-            Chunking::new(chunk, overlap)?,
-            |progress| {
-                if progressive {
-                    print_progressive(&progress, &mut stdout).map_err(candle::Error::wrap)?;
-                }
-                if args.debug && !progress.done {
-                    debug_log!(
-                        t0,
-                        "streamed {:.1}s, tokens={}",
-                        progress.processed_secs,
-                        progress.total_tokens
-                    );
-                }
-                Ok(())
-            },
-        )?
-    } else {
-        let chunking = args
-            .chunk_duration
-            .map(|chunk| Chunking::new(chunk, args.overlap_duration))
-            .transpose()?;
-        model.transcribe(&args.input, &decoding_config, chunking)?
+        Mode::Chunked(chunking) => {
+            model.transcribe(&args.input, &decoding_config, Some(chunking))?
+        }
+        Mode::Whole => model.transcribe(&args.input, &decoding_config, None)?,
     };
 
     if args.debug {
@@ -568,26 +629,101 @@ mod tests {
         assert_eq!(stream_window(60.0), (60.0, 15.0));
     }
 
+    fn parse(extra: &[&str]) -> Result<Mode, String> {
+        let mut argv = vec!["parakeet", "--input", "a.wav"];
+        argv.extend_from_slice(extra);
+        parse_cli(argv)
+            .map(|(_, mode)| mode)
+            .map_err(|e| e.to_string())
+    }
+
+    fn chunking(chunk: f64, overlap: f64) -> Chunking {
+        Chunking::new(chunk, overlap).unwrap()
+    }
+
     #[test]
-    fn validate_chunking_rejects_overlap_not_shorter_than_chunk() {
-        // Default --overlap-duration 15 with --chunk-duration 10 used to hang.
-        assert!(validate_chunking(Some(10.0), 15.0).is_err());
-        assert!(validate_chunking(Some(15.0), 15.0).is_err());
-        assert!(validate_chunking(Some(30.0), 15.0).is_ok());
-        assert!(validate_chunking(None, 15.0).is_ok());
+    fn cli_builds_validated_chunking() {
+        assert_eq!(parse(&[]), Ok(Mode::Whole));
+        assert_eq!(
+            parse(&["--chunk-duration", "30"]),
+            Ok(Mode::Chunked(chunking(30.0, DEFAULT_OVERLAP_SECS)))
+        );
+        assert_eq!(
+            parse(&["--chunk-duration", "10", "--overlap-duration", "2"]),
+            Ok(Mode::Chunked(chunking(10.0, 2.0)))
+        );
+        assert_eq!(
+            parse(&["--chunk-duration", "10", "--overlap-duration", "0"]),
+            Ok(Mode::Chunked(chunking(10.0, 0.0)))
+        );
+        assert_eq!(parse(&["--stream"]), Ok(Mode::Stream(chunking(30.0, 15.0))));
+        assert_eq!(
+            parse(&["--stream", "--stream-chunk-secs", "10"]),
+            Ok(Mode::Stream(chunking(10.0, 5.0)))
+        );
+    }
+
+    #[test]
+    fn overlap_without_chunk_duration_is_an_error() {
+        // It used to be accepted and ignored.
+        let err = parse(&["--overlap-duration", "5"]).unwrap_err();
+        assert!(
+            err.contains("--overlap-duration needs --chunk-duration"),
+            "{err}"
+        );
+        // --stream documents that it ignores --overlap-duration.
+        assert_eq!(
+            parse(&["--stream", "--overlap-duration", "5"]),
+            Ok(Mode::Stream(chunking(30.0, 15.0)))
+        );
+    }
+
+    #[test]
+    fn cli_rejects_overlap_not_shorter_than_chunk() {
+        // The default 15 s overlap with --chunk-duration 10 used to hang.
+        for extra in [
+            &["--chunk-duration", "10"][..],
+            &["--chunk-duration", "15", "--overlap-duration", "15"],
+        ] {
+            let err = parse(extra).unwrap_err();
+            assert!(err.contains("must be shorter than chunk duration"), "{err}");
+        }
     }
 
     #[test]
     fn cli_rejects_bad_durations() {
-        let parse = |extra: &[&str]| {
-            let mut argv = vec!["parakeet", "--input", "a.wav"];
-            argv.extend_from_slice(extra);
-            Args::try_parse_from(argv)
+        for extra in [
+            &["--chunk-duration", "0"][..],
+            &["--chunk-duration", "-5"],
+            &["--chunk-duration", "NaN"],
+            &["--chunk-duration", "inf"],
+            &["--chunk-duration", "x"],
+            &["--chunk-duration", "30", "--overlap-duration", "-1"],
+            &["--chunk-duration", "30", "--overlap-duration", "NaN"],
+            &["--stream-chunk-secs", "inf"],
+            &["--stream-chunk-secs", "0"],
+            &["--stream", "--chunk-duration", "30"],
+        ] {
+            assert!(parse(extra).is_err(), "{extra:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn debug_logger_shows_only_this_crate() {
+        use log::Log;
+        let logger = StderrLogger {
+            start: Instant::now(),
         };
-        assert!(parse(&["--chunk-duration", "0"]).is_err());
-        assert!(parse(&["--chunk-duration", "NaN"]).is_err());
-        assert!(parse(&["--overlap-duration", "-1"]).is_err());
-        assert!(parse(&["--stream-chunk-secs", "inf"]).is_err());
-        assert!(parse(&["--chunk-duration", "30"]).is_ok());
+        let enabled = |target| {
+            logger.enabled(
+                &log::Metadata::builder()
+                    .level(log::Level::Trace)
+                    .target(target)
+                    .build(),
+            )
+        };
+        assert!(enabled("parakeet_candle_rs::parakeet::tdt"));
+        assert!(!enabled("hf_hub"));
+        assert!(!enabled("reqwest::connect"));
     }
 }
