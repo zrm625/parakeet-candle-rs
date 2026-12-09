@@ -9,8 +9,25 @@ use crate::parakeet::tokenizer;
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct ConvASRDecoderArgs {
     pub(crate) feat_in: usize,
-    pub(crate) num_classes: usize,
+    /// Classes excluding blank. As in NeMo, zero or less means "the size of
+    /// the vocabulary"; any other value must equal it.
+    pub(crate) num_classes: i64,
     pub(crate) vocabulary: Vec<String>,
+}
+
+impl ConvASRDecoderArgs {
+    /// Checks that `num_classes` agrees with the vocabulary. `key` names
+    /// this head in the config, for the error message.
+    pub(crate) fn validate(&self, key: &str) -> Result<()> {
+        let vocabulary = self.vocabulary.len();
+        if self.num_classes > 0 && self.num_classes as u64 != vocabulary as u64 {
+            return Err(candle::Error::Msg(format!(
+                "{key}.num_classes is {} but {key}.vocabulary has {vocabulary} entries",
+                self.num_classes
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -24,12 +41,10 @@ pub(crate) struct ConvASRDecoder {
 }
 
 impl ConvASRDecoder {
+    /// Loads the head of `args`, which [`ConvASRDecoderArgs::validate`] has
+    /// accepted: one output per vocabulary entry, plus blank.
     pub(crate) fn load(args: &ConvASRDecoderArgs, vb: VarBuilder) -> Result<Self> {
-        let num_classes = if args.num_classes > 0 {
-            args.num_classes
-        } else {
-            args.vocabulary.len()
-        } + 1;
+        let num_classes = args.vocabulary.len() + 1;
         let cfg = Conv1dConfig {
             padding: 0,
             stride: 1,
@@ -84,7 +99,7 @@ impl Decoder for CtcDecoder {
                 let span_probs = probs.narrow(1, start, end - start)?;
                 Ok(AlignedToken::new(
                     id,
-                    tokenizer::decode(&[id], &self.vocabulary),
+                    tokenizer::token_text(id, &self.vocabulary)?,
                     start as f64 * tr,
                     end as f64 * tr - start as f64 * tr,
                     confidence_from_span(&span_probs, vocab_size)?,

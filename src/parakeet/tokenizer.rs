@@ -1,9 +1,19 @@
-pub(crate) fn decode(tokens: &[usize], vocabulary: &[String]) -> String {
-    tokens
-        .iter()
-        .filter_map(|&id| vocabulary.get(id))
+use candle::Result;
+
+/// The text of token `id`, with SentencePiece's `▁` turned into a space.
+///
+/// Fails if `id` is not in `vocabulary`. Model loading checks that every
+/// class the decoders can emit has an entry, so an error here means a bug.
+pub(crate) fn token_text(id: usize, vocabulary: &[String]) -> Result<String> {
+    vocabulary
+        .get(id)
         .map(|s| s.replace('▁', " "))
-        .collect::<String>()
+        .ok_or_else(|| {
+            candle::Error::Msg(format!(
+                "token id {id} is outside the vocabulary of {} entries",
+                vocabulary.len()
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -19,22 +29,18 @@ mod tests {
     }
 
     #[test]
-    fn decode_basic() {
-        assert_eq!(decode(&[0, 1], &vocab()), " hello world");
+    fn token_text_replaces_sentencepiece_space() {
+        assert_eq!(token_text(0, &vocab()).unwrap(), " hello");
+        assert_eq!(token_text(2, &vocab()).unwrap(), " foo");
     }
 
     #[test]
-    fn decode_replaces_sentencepiece_space() {
-        assert_eq!(decode(&[0], &vocab()), " hello");
-    }
-
-    #[test]
-    fn decode_out_of_bounds_skipped() {
-        assert_eq!(decode(&[0, 99, 1], &vocab()), " hello world");
-    }
-
-    #[test]
-    fn decode_empty() {
-        assert_eq!(decode(&[], &vocab()), "");
+    fn token_text_rejects_unknown_id() {
+        let err = token_text(3, &vocab()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("token id 3 is outside the vocabulary of 3 entries"),
+            "{err}"
+        );
     }
 }
