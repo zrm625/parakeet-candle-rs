@@ -105,7 +105,7 @@ fn transcribe_all(model: &ParakeetModel, path: &Path) -> [(&'static str, Aligned
 fn assert_empty(results: &[(&str, AlignedResult)]) {
     for (path, result) in results {
         assert!(
-            result.text.is_empty() && result.sentences.is_empty(),
+            result.text().is_empty() && result.sentences().is_empty(),
             "{path}: expected an empty result, got {result:?}"
         );
     }
@@ -134,11 +134,11 @@ fn one_hop_file_is_decoded_on_every_path() {
     let config = DecodingConfig::default();
     let chunking = Chunking::new(1.0, 0.25).unwrap();
     let plain = model.transcribe(&path, &config, None).unwrap();
-    assert!(!plain.text.is_empty(), "zero weights decode token 0");
+    assert!(!plain.text().is_empty(), "zero weights decode token 0");
     let chunked = model.transcribe(&path, &config, Some(chunking)).unwrap();
     let streamed = model
         .transcribe_file_streaming(&path, &config, chunking, |_| Ok(()))
         .unwrap();
-    assert_eq!(chunked.text, plain.text);
-    assert_eq!(streamed.text, plain.text);
+    assert_eq!(chunked.text(), plain.text());
+    assert_eq!(streamed.text(), plain.text());
 }
