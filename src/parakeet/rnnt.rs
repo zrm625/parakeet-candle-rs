@@ -557,7 +557,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tokens.len(), 4 * 3);
-        assert!(tokens.iter().all(|t| t.id == 0));
+        assert!(tokens.iter().all(|t| t.id() == 0));
     }
 
     #[test]

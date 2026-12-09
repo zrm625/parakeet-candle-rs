@@ -274,32 +274,33 @@ fn load_model(reference: &Reference) -> ParakeetModel {
 /// tolerances above.
 fn assert_transcript(label: &str, actual: &AlignedResult, expected: &TranscriptRef) {
     let tokens: Vec<AlignedToken> = actual.tokens();
-    eprintln!("{label}: {:?}", actual.text);
-    assert_eq!(actual.text, expected.text, "{label}: transcript text");
+    eprintln!("{label}: {:?}", actual.text());
+    assert_eq!(actual.text(), expected.text, "{label}: transcript text");
     assert_eq!(tokens.len(), expected.tokens.len(), "{label}: token count");
     let mut worst_conf = 0f64;
     for (i, (a, e)) in tokens.iter().zip(&expected.tokens).enumerate() {
         assert_eq!(
-            (a.id, a.text.as_str()),
+            (a.id(), a.text()),
             (e.id, e.text.as_str()),
             "{label}: token {i}"
         );
         assert!(
-            (a.start - e.start).abs() <= TIME_ABS && (a.duration - e.duration).abs() <= TIME_ABS,
+            (a.start() - e.start).abs() <= TIME_ABS
+                && (a.duration() - e.duration).abs() <= TIME_ABS,
             "{label}: token {i} {:?} at {}+{} expected {}+{}",
-            a.text,
-            a.start,
-            a.duration,
+            a.text(),
+            a.start(),
+            a.duration(),
             e.start,
             e.duration
         );
         // f64::max ignores NaN, so check finiteness before aggregating.
         assert!(
-            a.confidence.is_finite(),
+            a.confidence().is_finite(),
             "{label}: token {i} confidence {}",
-            a.confidence
+            a.confidence()
         );
-        worst_conf = worst_conf.max((a.confidence - e.confidence).abs());
+        worst_conf = worst_conf.max((a.confidence() - e.confidence).abs());
     }
     eprintln!("{label}: max confidence diff {worst_conf:.3e}");
     assert!(
@@ -515,16 +516,16 @@ fn check_streaming(
             return Some(format!("{label}: add_audio failed: {e}"));
         }
     };
-    let rust_edits = word_edits(offline, &result.text);
+    let rust_edits = word_edits(offline, result.text());
     eprintln!(
         "  rust stream: {:?} ({rust_edits}/{words} word edits)",
-        result.text
+        result.text()
     );
     eprintln!(
         "  rust tokens: {:?}",
         result
             .iter_tokens()
-            .map(|t| (t.text.as_str(), t.start, t.duration))
+            .map(|t| (t.text(), t.start(), t.duration()))
             .collect::<Vec<_>>()
     );
     if rust_edits > mlx_edits + 1 {
@@ -539,13 +540,15 @@ fn check_streaming(
     let clip_end = reference.audio.num_samples as f64 / reference.audio.sample_rate as f64;
     let mut previous = 0.0;
     for t in result.iter_tokens() {
-        if t.start + TIME_ABS < previous || t.end > clip_end + TIME_ABS {
+        if t.start() + TIME_ABS < previous || t.end() > clip_end + TIME_ABS {
             return Some(format!(
                 "{label}: token {:?} at {}..{} s is out of order or past the {clip_end} s clip",
-                t.text, t.start, t.end
+                t.text(),
+                t.start(),
+                t.end()
             ));
         }
-        previous = t.start;
+        previous = t.start();
     }
     None
 }
@@ -581,7 +584,8 @@ fn streaming_close_to_offline() {
     let mel = get_logmel(&audio, model.preprocessor_config(), &Device::Cpu).unwrap();
     let after = model.generate(&mel, &DecodingConfig::default()).unwrap();
     assert_eq!(
-        after[0].text, reference.greedy_full_precision_mel.text,
+        after[0].text(),
+        reference.greedy_full_precision_mel.text,
         "offline transcript after streaming"
     );
 

@@ -42,9 +42,9 @@
 //!     &DecodingConfig::default(),
 //!     Some(Chunking::new(60.0, 15.0)?), // 60 s windows, 15 s overlap
 //! )?;
-//! println!("{}", result.text);
-//! for sentence in &result.sentences {
-//!     println!("[{:.2}-{:.2}] {}", sentence.start, sentence.end, sentence.text);
+//! println!("{}", result.text());
+//! for sentence in result.sentences() {
+//!     println!("[{:.2}-{:.2}] {}", sentence.start(), sentence.end(), sentence.text());
 //! }
 //! # Ok(())
 //! # }

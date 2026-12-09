@@ -223,7 +223,6 @@ impl<'a> StreamingParakeet<'a> {
 
 fn shift_tokens(tokens: &mut [AlignedToken], secs: f64) {
     for token in tokens {
-        token.start += secs;
-        token.end = token.start + token.duration;
+        token.shift(secs);
     }
 }
