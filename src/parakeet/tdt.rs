@@ -51,10 +51,12 @@ impl Deref for Durations {
 /// error for a search that can't produce a transcript, so a `Beam` is
 /// always valid before any audio is encoded.
 ///
-/// The search keeps up to `beam_size` hypotheses and stops once
-/// `round(beam_size * patience)` of them have consumed every frame. It
-/// returns the finished hypothesis with the best score divided by
-/// `tokens ^ length_penalty`.
+/// The search keeps up to `beam_size` hypotheses. Like parakeet-mlx, it
+/// stops once `round(beam_size * patience)` of them have consumed every
+/// frame, but it also keeps going while an unfinished hypothesis outscores
+/// every finished one. This is a heuristic: a hypothesis's score can still
+/// rise after the search stops. It returns the finished hypothesis with the
+/// best score divided by `tokens ^ length_penalty`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Beam {
     beam_size: NonZeroUsize,
@@ -301,7 +303,9 @@ impl TdtDecoder {
         let max_candidates = beam.max_candidates.get();
         let tr = self.time_ratio;
 
-        let mut finished: Vec<Hypothesis> = Vec::new();
+        // The best finished hypothesis, and how many have finished.
+        let mut best: Option<Hypothesis> = None;
+        let mut finished = 0usize;
         let mut active = vec![Hypothesis {
             score: 0.0,
             step: 0,
@@ -326,14 +330,13 @@ impl TdtDecoder {
         // end: a hypothesis advances a frame at least every `max_symbols`
         // rounds.
         loop {
-            let best_finished = finished
-                .iter()
-                .map(|h| h.final_score(beam.length_penalty))
-                .fold(f64::NEG_INFINITY, f64::max);
+            let best_finished = best
+                .as_ref()
+                .map_or(f64::NEG_INFINITY, |h| h.final_score(beam.length_penalty));
             let leader_finished = active
                 .iter()
                 .all(|h| h.final_score(beam.length_penalty) <= best_finished);
-            if active.is_empty() || (finished.len() >= max_candidates && leader_finished) {
+            if active.is_empty() || (finished >= max_candidates && leader_finished) {
                 break;
             }
             let mut candidates: HashMap<String, Hypothesis> = HashMap::new();
@@ -439,16 +442,18 @@ impl TdtDecoder {
                 }
             }
 
-            for hyp in candidates.values() {
-                if hyp.step >= length {
-                    finished.push(hyp.clone());
+            let (done, mut active_list): (Vec<_>, Vec<_>) =
+                candidates.into_values().partition(|h| h.step >= length);
+            finished += done.len();
+            for hyp in done {
+                let score = hyp.final_score(beam.length_penalty);
+                if best
+                    .as_ref()
+                    .is_none_or(|b| score > b.final_score(beam.length_penalty))
+                {
+                    best = Some(hyp);
                 }
             }
-
-            let mut active_list: Vec<Hypothesis> = candidates
-                .into_values()
-                .filter(|h| h.step < length)
-                .collect();
             active_list.sort_by(|a, b| {
                 b.score
                     .partial_cmp(&a.score)
@@ -458,11 +463,7 @@ impl TdtDecoder {
         }
 
         // Only finished hypotheses have consumed every frame.
-        let Some(best) = finished.into_iter().max_by(|a, b| {
-            a.final_score(beam.length_penalty)
-                .partial_cmp(&b.final_score(beam.length_penalty))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) else {
+        let Some(best) = best else {
             return Err(candle::Error::Msg(
                 "internal error: beam search ended without a finished hypothesis".to_string(),
             ));
