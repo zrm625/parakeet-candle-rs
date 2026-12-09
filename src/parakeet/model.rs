@@ -239,9 +239,14 @@ impl ParakeetModel {
     /// Transcribes an audio file in overlapping windows, reading it
     /// incrementally so that at most one window is held in memory.
     ///
-    /// `on_progress` receives tokens as they become stable, which lets a
-    /// caller print a transcript progressively. An error from it stops
-    /// transcription and is returned.
+    /// `on_progress` receives tokens as they become final, which lets a
+    /// caller print a transcript progressively: joining every
+    /// [`ChunkProgress::new_tokens`] gives exactly the tokens of the returned
+    /// result. A token is final once it starts before the next window, and a
+    /// later window never drops or replaces it. Where a merge would have
+    /// revised a final token, the result can differ from
+    /// [`transcribe`](Self::transcribe) with the same chunking. An
+    /// error from `on_progress` stops transcription and is returned.
     pub fn transcribe_file_streaming(
         &mut self,
         path: &Path,
