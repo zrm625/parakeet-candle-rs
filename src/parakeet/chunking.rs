@@ -287,8 +287,8 @@ impl SampleSource for AudioReader {
 /// Transcribes audio read incrementally from `source`, holding at most one
 /// window in memory.
 ///
-/// It decodes the same windows as [`transcribe_slice`] on the same audio,
-/// except that input shorter than one hop is not decoded at all. A window is
+/// It decodes the same windows as [`transcribe_slice`] on the same audio.
+/// Input shorter than one hop is not decoded at all. A window is
 /// the last one when it is shorter than a full chunk or when the input ends
 /// right after it, so an overlap that was already decoded is never decoded
 /// again on its own.

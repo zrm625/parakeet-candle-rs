@@ -105,6 +105,14 @@ impl<'a> StreamingParakeet<'a> {
         })
     }
 
+    /// Appends `audio` to the stream and decodes every complete hop.
+    ///
+    /// `audio` must be mono `f32` samples at the model's
+    /// [`sample_rate`](ParakeetModel::sample_rate), continuing the samples
+    /// passed before. Mix multichannel audio down and resample it first;
+    /// [`AudioReader`](crate::parakeet::AudioReader) does both for files.
+    /// Audio at another rate gives a wrong transcript without an error.
+    /// Samples short of a whole hop wait for the next call.
     pub fn add_audio(&mut self, audio: &[f32]) -> Result<()> {
         self.audio_buffer.extend_from_slice(audio);
         let pre = &self.model.preprocessor;

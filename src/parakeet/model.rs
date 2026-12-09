@@ -326,7 +326,8 @@ impl ParakeetModel {
         self.decoder.vocabulary()
     }
 
-    /// Runs the Conformer encoder on a log-mel batch from [`get_logmel`].
+    /// Runs the Conformer encoder on a log-mel batch from [`get_logmel`],
+    /// computed as [`generate`](Self::generate) describes.
     ///
     /// Returns the encoder features, shaped `(batch, frames, d_model)`, and
     /// the valid frame count of each batch item as `i64`.
@@ -336,6 +337,13 @@ impl ParakeetModel {
 
     /// Transcribes a log-mel batch of shape `(B, T, F)` or `(T, F)`, one
     /// result per batch row.
+    ///
+    /// Compute each row with [`get_logmel`] from mono `f32` samples at
+    /// [`Self::sample_rate`] and this model's
+    /// [`preprocessor_config`](Self::preprocessor_config). Mix multichannel
+    /// audio down and resample it first; [`load_audio`] and [`AudioReader`]
+    /// do both for files. Features computed at another rate or with other
+    /// settings give a wrong transcript without an error.
     pub fn generate(&self, mel: &Tensor, config: &DecodingConfig) -> Result<Vec<AlignedResult>> {
         let mel = if mel.dims().len() == 2 {
             mel.unsqueeze(0)?
@@ -363,7 +371,14 @@ impl ParakeetModel {
             .collect()
     }
 
+    /// Transcribes mono `samples` at [`Self::sample_rate`]. Input shorter
+    /// than one hop, including empty input, gives an empty result without
+    /// running the model. Every file transcription path decodes through
+    /// here, so they all treat short input the same way.
     fn generate_samples(&self, samples: &[f32], config: &DecodingConfig) -> Result<AlignedResult> {
+        if samples.len() < self.preprocessor.hop_length() {
+            return Ok(sentences_to_result(&[]));
+        }
         let mel = get_logmel(samples, &self.preprocessor, &self.device)?;
         Ok(self.generate(&mel, config)?.swap_remove(0))
     }
@@ -373,6 +388,11 @@ impl ParakeetModel {
     /// With `chunking`, audio longer than one window is decoded in
     /// overlapping windows whose tokens are merged. The windows are checked
     /// against the model's sample rate and hop before the file is read.
+    ///
+    /// A file with less than one hop of audio, including an empty file,
+    /// gives an empty result, as it does with
+    /// [`transcribe_file_streaming`](Self::transcribe_file_streaming). A
+    /// packet that fails to decode is an error; see [`AudioReader`].
     pub fn transcribe(
         &self,
         path: &Path,
@@ -401,6 +421,9 @@ impl ParakeetModel {
     /// revised a final token, the result can differ from
     /// [`transcribe`](Self::transcribe) with the same chunking. An
     /// error from `on_progress` stops transcription and is returned.
+    ///
+    /// Short and empty files give an empty result, and an undecodable
+    /// packet is an error, as with [`transcribe`](Self::transcribe).
     pub fn transcribe_file_streaming(
         &self,
         path: &Path,

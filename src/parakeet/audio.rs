@@ -7,7 +7,6 @@ use rubato::{
     SincInterpolationType, WindowFunction,
 };
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
-use symphonia::core::errors::Error as DecodeError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
@@ -177,15 +176,13 @@ impl PreprocessArgs {
     }
 }
 
+/// Decodes a whole audio file into mono `f32` samples at `sampling_rate`
+/// Hz, as [`AudioReader`] does. A file with no audio gives an empty `Vec`.
 pub fn load_audio(path: &std::path::Path, sampling_rate: usize) -> Result<Vec<f32>> {
     let mut reader = AudioReader::open(path, sampling_rate)?;
     let mut audio = Vec::new();
     while !reader.is_finished() {
         audio.extend(reader.read_chunk(16_384)?);
-    }
-
-    if audio.is_empty() {
-        return Err(candle::Error::Msg("no audio samples decoded".to_string()));
     }
     Ok(audio)
 }
@@ -369,6 +366,15 @@ impl StreamResampler {
 
 /// Incremental audio file reader that decodes and resamples audio in chunks
 /// without loading the entire file into memory.
+///
+/// It reads the first audio track, mixes its channels down to mono by
+/// averaging them, and resamples to the target rate, so its output is what
+/// [`get_logmel`] and [`StreamingParakeet::add_audio`] expect.
+///
+/// A packet that the codec can't decode is an error, not skipped: skipping
+/// it would drop its audio and shift every later timestamp.
+///
+/// [`StreamingParakeet::add_audio`]: crate::parakeet::StreamingParakeet::add_audio
 pub struct AudioReader {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
@@ -383,6 +389,7 @@ pub struct AudioReader {
 }
 
 impl AudioReader {
+    /// Opens `path` to read its first audio track at `target_sr` Hz.
     pub fn open(path: &std::path::Path, target_sr: usize) -> Result<Self> {
         if !path.exists() {
             return Err(candle::Error::Msg(format!(
@@ -444,8 +451,9 @@ impl AudioReader {
         })
     }
 
-    /// Read the next chunk of resampled mono samples.
-    /// Returns an empty `Vec` when all audio has been consumed.
+    /// Reads the next `requested_samples` mono samples at the target rate,
+    /// or fewer at the end of the file. Returns an empty `Vec` when all
+    /// audio has been consumed.
     pub fn read_chunk(&mut self, requested_samples: usize) -> Result<Vec<f32>> {
         while self.output_buffer.len() < requested_samples && !self.finished {
             self.decode_next_packet()?;
@@ -482,8 +490,11 @@ impl AudioReader {
         }
         let decoded = match self.decoder.decode(&packet) {
             Ok(decoded) => decoded,
-            Err(DecodeError::IoError(_) | DecodeError::DecodeError(_)) => return Ok(()),
-            Err(e) => return Err(candle::Error::Msg(format!("decode error: {e}"))),
+            Err(e) => {
+                return Err(candle::Error::Msg(format!(
+                    "failed to decode audio packet: {e}"
+                )));
+            }
         };
         decoded.copy_to_vec_interleaved(&mut self.sample_buf);
         let channels = decoded.spec().channels().count();
@@ -1211,5 +1222,59 @@ mod tests {
         for (x, (y, z)) in a.iter().zip(b.iter().zip(&c)) {
             assert!((x - y).abs() < 1e-5 && (x - z).abs() < 1e-5);
         }
+    }
+
+    /// Writes a mono 16 kHz IMA ADPCM WAV file of `blocks` silent 256-byte
+    /// blocks to a fresh temp path. Each block holds 505 samples. Block
+    /// `corrupt`, if any, gets an out-of-range step index, which the codec
+    /// rejects as undecodable while the container still reads it.
+    fn write_adpcm_wav(name: &str, blocks: usize, corrupt: Option<usize>) -> std::path::PathBuf {
+        const BLOCK: usize = 256;
+        const FRAMES_PER_BLOCK: u32 = 505;
+        let mut data = vec![0u8; blocks * BLOCK];
+        if let Some(i) = corrupt {
+            data[i * BLOCK + 2] = 0xff;
+        }
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&0x11u16.to_le_bytes()); // IMA ADPCM
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&16_000u32.to_le_bytes());
+        fmt.extend_from_slice(&(16_000 * BLOCK as u32 / FRAMES_PER_BLOCK).to_le_bytes());
+        fmt.extend_from_slice(&(BLOCK as u16).to_le_bytes());
+        fmt.extend_from_slice(&4u16.to_le_bytes()); // bits per sample
+        fmt.extend_from_slice(&2u16.to_le_bytes()); // extension size
+        fmt.extend_from_slice(&(FRAMES_PER_BLOCK as u16).to_le_bytes());
+        let fact = (blocks as u32 * FRAMES_PER_BLOCK).to_le_bytes();
+
+        let mut riff = b"WAVE".to_vec();
+        for (id, chunk) in [
+            (b"fmt ", &fmt[..]),
+            (b"fact", &fact[..]),
+            (b"data", &data[..]),
+        ] {
+            riff.extend_from_slice(id);
+            riff.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            riff.extend_from_slice(chunk);
+        }
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&(riff.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&riff);
+
+        let dir = std::env::temp_dir().join(format!("parakeet-audio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn undecodable_packet_is_an_error() {
+        let path = write_adpcm_wav("valid.wav", 20, None);
+        assert_eq!(load_audio(&path, 16_000).unwrap().len(), 20 * 505);
+
+        let path = write_adpcm_wav("corrupt.wav", 20, Some(10));
+        let err = load_audio(&path, 16_000).map(|a| a.len()).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("failed to decode audio packet"), "{err}");
     }
 }
