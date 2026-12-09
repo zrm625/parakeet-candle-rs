@@ -35,7 +35,7 @@
 //! let vb = unsafe {
 //!     VarBuilder::from_mmaped_safetensors(&["model.safetensors"], DType::F32, &device)?
 //! };
-//! let mut model = from_config_value(config, vb)?;
+//! let model = from_config_value(config, vb)?;
 //!
 //! let result = model.transcribe(
 //!     std::path::Path::new("speech.wav"),

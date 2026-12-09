@@ -133,6 +133,10 @@ pub enum Architecture {
 }
 
 /// A loaded Parakeet model: a Conformer encoder and one decoder.
+///
+/// Inference takes `&self` and never modifies the model, so one loaded
+/// model can be shared across threads, for example in an `Arc`, and used
+/// for concurrent transcription without a lock.
 #[derive(Debug)]
 pub struct ParakeetModel {
     architecture: Architecture,
@@ -142,6 +146,12 @@ pub struct ParakeetModel {
     pub(crate) decoder: Box<dyn Decoder>,
     pub(crate) device: Device,
 }
+
+// Sharing a model across threads is part of the public contract.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ParakeetModel>();
+};
 
 impl ParakeetModel {
     pub fn architecture(&self) -> Architecture {
@@ -168,17 +178,13 @@ impl ParakeetModel {
     ///
     /// Returns the encoder features, shaped `(batch, frames, d_model)`, and
     /// the valid frame count of each batch item as `i64`.
-    pub fn encode(&mut self, mel: &Tensor) -> Result<(Tensor, Tensor)> {
+    pub fn encode(&self, mel: &Tensor) -> Result<(Tensor, Tensor)> {
         self.encoder.forward(mel)
     }
 
     /// Transcribes a log-mel batch of shape `(B, T, F)` or `(T, F)`, one
     /// result per batch row.
-    pub fn generate(
-        &mut self,
-        mel: &Tensor,
-        config: &DecodingConfig,
-    ) -> Result<Vec<AlignedResult>> {
+    pub fn generate(&self, mel: &Tensor, config: &DecodingConfig) -> Result<Vec<AlignedResult>> {
         let mel = if mel.dims().len() == 2 {
             mel.unsqueeze(0)?
         } else {
@@ -205,11 +211,7 @@ impl ParakeetModel {
             .collect()
     }
 
-    fn generate_samples(
-        &mut self,
-        samples: &[f32],
-        config: &DecodingConfig,
-    ) -> Result<AlignedResult> {
+    fn generate_samples(&self, samples: &[f32], config: &DecodingConfig) -> Result<AlignedResult> {
         let mel = get_logmel(samples, &self.preprocessor, &self.device)?;
         Ok(self.generate(&mel, config)?.swap_remove(0))
     }
@@ -220,7 +222,7 @@ impl ParakeetModel {
     /// overlapping windows whose tokens are merged. The windows are checked
     /// against the model's sample rate and hop before the file is read.
     pub fn transcribe(
-        &mut self,
+        &self,
         path: &Path,
         config: &DecodingConfig,
         chunking: Option<Chunking>,
@@ -248,7 +250,7 @@ impl ParakeetModel {
     /// [`transcribe`](Self::transcribe) with the same chunking. An
     /// error from `on_progress` stops transcription and is returned.
     pub fn transcribe_file_streaming(
-        &mut self,
+        &self,
         path: &Path,
         config: &DecodingConfig,
         chunking: Chunking,
@@ -270,7 +272,7 @@ impl ParakeetModel {
     /// Starts an incremental transcription session with a rotating encoder
     /// cache. The model is borrowed for the session and is not modified.
     pub fn stream(
-        &mut self,
+        &self,
         config: StreamingConfig,
         decoding: DecodingConfig,
     ) -> Result<StreamingParakeet<'_>> {

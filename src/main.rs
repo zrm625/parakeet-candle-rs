@@ -185,7 +185,7 @@ fn hub_load_safetensors(
         .collect()
 }
 
-fn print_debug_features(model: &mut ParakeetModel, input: &Path) -> Result<()> {
+fn print_debug_features(model: &ParakeetModel, input: &Path) -> Result<()> {
     let pre = model.preprocessor_config().clone();
     let audio = load_audio(input, pre.sample_rate())?;
     let audio_secs = audio.len() as f64 / pre.sample_rate() as f64;
@@ -351,7 +351,7 @@ fn main() -> Result<()> {
     // modified while memory-mapped. The mmap lifetime is tied to the VarBuilder.
     let vb =
         unsafe { VarBuilder::from_mmaped_safetensors(&safetensors_files, DType::F32, &device)? };
-    let mut model = from_config_value(config, vb)?;
+    let model = from_config_value(config, vb)?;
     if args.debug {
         debug_log!(t0, "model loaded successfully");
     }
@@ -370,7 +370,7 @@ fn main() -> Result<()> {
     };
 
     if args.debug {
-        print_debug_features(&mut model, &args.input)?;
+        print_debug_features(&model, &args.input)?;
     }
 
     if !args.stream
