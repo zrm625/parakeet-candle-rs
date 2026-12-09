@@ -259,6 +259,11 @@ impl RelPositionalEncoding {
     pub(crate) fn forward(&mut self, x: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
         let (_, seq_len, _) = x.dims3()?;
         let input_len = seq_len + offset;
+        if input_len == 0 {
+            return Err(candle::Error::Msg(
+                "relative positional encoding needs at least one frame".to_string(),
+            ));
+        }
         if input_len > self.max_len {
             self.max_len = input_len + 1;
             self.pe = Self::build_pe(self.d_model, self.max_len, x.device())?;
@@ -270,5 +275,21 @@ impl RelPositionalEncoding {
         let end_idx = (center + input_len).min(buffer_len);
         let pos_emb = self.pe.narrow(1, start_idx, end_idx - start_idx)?;
         Ok((x, pos_emb))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rel_pos_encoding_rejects_zero_frames() {
+        let device = Device::Cpu;
+        let mut pos_enc = RelPositionalEncoding::new(8, 16, false, &device).unwrap();
+        let empty = Tensor::zeros((1, 0, 8), DType::F32, &device).unwrap();
+        assert!(pos_enc.forward(&empty, 0).is_err());
+        // With cached frames before it, an empty chunk still has positions.
+        let (_, pos) = pos_enc.forward(&empty, 3).unwrap();
+        assert_eq!(pos.dims3().unwrap(), (1, 5, 8));
     }
 }

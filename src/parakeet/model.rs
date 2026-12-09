@@ -149,7 +149,7 @@ impl ParakeetModel {
     }
 
     pub fn sample_rate(&self) -> usize {
-        self.preprocessor.sample_rate
+        self.preprocessor.sample_rate()
     }
 
     pub fn preprocessor_config(&self) -> &PreprocessArgs {
@@ -306,9 +306,8 @@ pub fn from_config_value(config: serde_json::Value, vb: VarBuilder) -> Result<Pa
         preprocessor,
         encoder: encoder_args,
     } = parse(&config)?;
-    preprocessor.validate()?;
     let tr = time_ratio(&preprocessor, &encoder_args);
-    let subsampling_factor = encoder_args.subsampling_factor;
+    let subsampling_factor = encoder_args.subsampling_factor.get();
     let device = vb.device().clone();
     let encoder = Conformer::load(encoder_args, vb.pp("encoder"))?;
 
@@ -378,7 +377,7 @@ fn load_transducer(
 }
 
 fn time_ratio(pre: &PreprocessArgs, enc: &ConformerArgs) -> f64 {
-    enc.subsampling_factor as f64 / pre.sample_rate as f64 * pre.hop_length() as f64
+    enc.subsampling_factor.get() as f64 / pre.sample_rate() as f64 * pre.hop_length() as f64
 }
 
 #[cfg(test)]
@@ -393,40 +392,33 @@ mod tests {
     }
 
     #[test]
-    fn time_ratio_positive() {
-        let pre = PreprocessArgs {
-            sample_rate: 16000,
-            normalize: "per_feature".to_string(),
-            window_size: 0.025,
-            window_stride: 0.01,
-            window: "hann".to_string(),
-            features: 80,
-            n_fft: 512,
-            dither: 0.0,
-            pad_to: 0,
-            pad_value: 0.0,
-            preemph: Some(0.97),
-            mag_power: 2.0,
-        };
-        let enc = ConformerArgs {
-            feat_in: 80,
-            n_layers: 24,
-            d_model: 512,
-            n_heads: 8,
-            ff_expansion_factor: 4,
-            subsampling_factor: 4,
-            self_attention_model: "rel_pos".to_string(),
-            subsampling: "dw_striding".to_string(),
-            conv_kernel_size: 9,
-            subsampling_conv_channels: 256,
-            pos_emb_max_len: 5000,
-            causal_downsampling: false,
-            use_bias: true,
-            xscaling: false,
-            att_context_size: None,
-        };
-        let tr = time_ratio(&pre, &enc);
-        assert!(tr > 0.0, "time_ratio should be positive, got {tr}");
+    fn time_ratio_is_seconds_per_encoder_frame() {
+        let pre: PreprocessArgs = serde_json::from_value(serde_json::json!({
+            "sample_rate": 16000,
+            "normalize": "per_feature",
+            "window_size": 0.025,
+            "window_stride": 0.01,
+            "window": "hann",
+            "features": 80,
+            "n_fft": 512,
+        }))
+        .unwrap();
+        let enc: ConformerArgs = serde_json::from_value(serde_json::json!({
+            "feat_in": 80,
+            "n_layers": 24,
+            "d_model": 512,
+            "n_heads": 8,
+            "ff_expansion_factor": 4,
+            "subsampling_factor": 4,
+            "self_attention_model": "rel_pos",
+            "subsampling": "dw_striding",
+            "conv_kernel_size": 9,
+            "subsampling_conv_channels": 256,
+            "pos_emb_max_len": 5000,
+        }))
+        .unwrap();
+        // Four 10 ms hops per encoder frame.
+        assert!((time_ratio(&pre, &enc) - 0.04).abs() < 1e-12);
     }
 
     #[test]

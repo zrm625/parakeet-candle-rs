@@ -187,12 +187,12 @@ fn hub_load_safetensors(
 
 fn print_debug_features(model: &mut ParakeetModel, input: &Path) -> Result<()> {
     let pre = model.preprocessor_config().clone();
-    let audio = load_audio(input, pre.sample_rate)?;
-    let audio_secs = audio.len() as f64 / pre.sample_rate as f64;
+    let audio = load_audio(input, pre.sample_rate())?;
+    let audio_secs = audio.len() as f64 / pre.sample_rate() as f64;
     eprintln!(
         "debug: audio_len={} samples secs={audio_secs:.2} sr={}",
         audio.len(),
-        pre.sample_rate
+        pre.sample_rate()
     );
     let mel = get_logmel(&audio, &pre, model.device())?;
     let (mb, mt, mf) = mel.dims3()?;

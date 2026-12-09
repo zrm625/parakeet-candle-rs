@@ -13,24 +13,45 @@ use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct PreprocessArgs {
-    pub sample_rate: usize,
-    pub normalize: String,
-    pub window_size: f64,
-    pub window_stride: f64,
-    pub window: String,
-    pub features: usize,
-    pub n_fft: usize,
-    pub dither: f64,
+/// The spectrogram window applied to each frame, as NeMo names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Window {
+    #[serde(alias = "hanning")]
+    Hann,
+    Hamming,
+    Blackman,
+    Bartlett,
+    /// Rectangular: no window.
+    None,
+}
+
+/// How log-mel features are normalized, as NeMo names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Normalize {
+    /// Zero mean and unit variance for each mel band over time.
+    PerFeature,
+    /// Zero mean and unit variance over all bands and frames together.
+    AllFeatures,
+}
+
+/// The preprocessor section of a NeMo config, as written.
+#[derive(Debug, serde::Deserialize)]
+struct RawPreprocessArgs {
+    sample_rate: usize,
+    normalize: Normalize,
+    window_size: f64,
+    window_stride: f64,
+    window: Window,
+    features: usize,
+    n_fft: usize,
     #[serde(default)]
-    pub pad_to: usize,
-    #[serde(default)]
-    pub pad_value: f64,
+    pad_to: usize,
     #[serde(default = "default_preemph")]
-    pub preemph: Option<f64>,
+    preemph: Option<f64>,
     #[serde(default = "default_mag_power")]
-    pub mag_power: f64,
+    mag_power: f64,
 }
 
 fn default_preemph() -> Option<f64> {
@@ -41,42 +62,125 @@ fn default_mag_power() -> f64 {
     2.0
 }
 
-impl PreprocessArgs {
-    pub fn win_length(&self) -> usize {
-        (self.window_size * self.sample_rate as f64) as usize
-    }
+/// Validated log-mel front-end settings, read from the `preprocessor`
+/// section of a NeMo config.
+///
+/// The only way to build one is to deserialize it, which rejects settings
+/// [`get_logmel`] can't honor: unknown `window` or `normalize` names, a
+/// window or hop shorter than one sample, a window longer than `n_fft`, and
+/// a non-zero `pad_to`. NeMo pads the spectrogram to a multiple of `pad_to`
+/// frames and masks the padding in the encoder; this crate's encoder has no
+/// such mask, so it can't reproduce that.
+///
+/// `dither` and `pad_value` are accepted and ignored. NeMo applies dither
+/// only in training, and `pad_value` only matters with `pad_to`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(try_from = "RawPreprocessArgs")]
+pub struct PreprocessArgs {
+    sample_rate: usize,
+    normalize: Normalize,
+    window: Window,
+    features: usize,
+    n_fft: usize,
+    win_length: usize,
+    hop_length: usize,
+    preemph: Option<f64>,
+    mag_power: f64,
+}
 
-    pub fn hop_length(&self) -> usize {
-        (self.window_stride * self.sample_rate as f64) as usize
-    }
+impl TryFrom<RawPreprocessArgs> for PreprocessArgs {
+    type Error = String;
 
-    /// Call after deserialization to catch invalid configs early.
-    pub fn validate(&self) -> Result<()> {
-        if self.sample_rate == 0 {
-            return Err(candle::Error::Msg("sample_rate must be > 0".to_string()));
+    fn try_from(raw: RawPreprocessArgs) -> std::result::Result<Self, String> {
+        if raw.sample_rate == 0 {
+            return Err("sample_rate must be > 0".to_string());
         }
-        if self.window_size <= 0.0 {
-            return Err(candle::Error::Msg("window_size must be > 0".to_string()));
-        }
-        if self.window_stride <= 0.0 {
-            return Err(candle::Error::Msg("window_stride must be > 0".to_string()));
-        }
-        if self.n_fft == 0 || !self.n_fft.is_power_of_two() {
-            return Err(candle::Error::Msg(
-                "n_fft must be a positive power of 2".to_string(),
+        if !(raw.window_size.is_finite() && raw.window_size > 0.0) {
+            return Err(format!(
+                "window_size must be a positive number of seconds, got {}",
+                raw.window_size
             ));
         }
-        if self.win_length() > self.n_fft {
-            return Err(candle::Error::Msg(format!(
-                "window length ({}) must not exceed n_fft ({})",
-                self.win_length(),
-                self.n_fft
-            )));
+        if !(raw.window_stride.is_finite() && raw.window_stride > 0.0) {
+            return Err(format!(
+                "window_stride must be a positive number of seconds, got {}",
+                raw.window_stride
+            ));
         }
-        if self.features == 0 {
-            return Err(candle::Error::Msg("features must be > 0".to_string()));
+        // NeMo truncates both lengths to whole samples.
+        let win_length = (raw.window_size * raw.sample_rate as f64) as usize;
+        let hop_length = (raw.window_stride * raw.sample_rate as f64) as usize;
+        if win_length == 0 {
+            return Err(format!(
+                "window_size {} s is shorter than one sample at {} Hz",
+                raw.window_size, raw.sample_rate
+            ));
         }
-        Ok(())
+        if hop_length == 0 {
+            return Err(format!(
+                "window_stride {} s is shorter than one sample at {} Hz",
+                raw.window_stride, raw.sample_rate
+            ));
+        }
+        if !raw.n_fft.is_power_of_two() {
+            return Err(format!(
+                "n_fft must be a positive power of 2, got {}",
+                raw.n_fft
+            ));
+        }
+        if win_length > raw.n_fft {
+            return Err(format!(
+                "window length ({win_length}) must not exceed n_fft ({})",
+                raw.n_fft
+            ));
+        }
+        if raw.features == 0 {
+            return Err("features must be > 0".to_string());
+        }
+        if raw.pad_to != 0 {
+            return Err(format!(
+                "pad_to = {} is not supported; only 0 (no frame padding) is",
+                raw.pad_to
+            ));
+        }
+        Ok(Self {
+            sample_rate: raw.sample_rate,
+            normalize: raw.normalize,
+            window: raw.window,
+            features: raw.features,
+            n_fft: raw.n_fft,
+            win_length,
+            hop_length,
+            preemph: raw.preemph,
+            mag_power: raw.mag_power,
+        })
+    }
+}
+
+impl PreprocessArgs {
+    /// Audio sample rate in Hz. Always non-zero.
+    pub fn sample_rate(&self) -> usize {
+        self.sample_rate
+    }
+
+    /// Number of mel bands in each frame. Always non-zero.
+    pub fn features(&self) -> usize {
+        self.features
+    }
+
+    /// FFT size in samples. Always a power of two.
+    pub fn n_fft(&self) -> usize {
+        self.n_fft
+    }
+
+    /// Window length in samples. Always non-zero and at most [`Self::n_fft`].
+    pub fn win_length(&self) -> usize {
+        self.win_length
+    }
+
+    /// Hop between frames in samples. Always non-zero.
+    pub fn hop_length(&self) -> usize {
+        self.hop_length
     }
 }
 
@@ -470,28 +574,28 @@ fn mel_filterbank(sr: usize, n_fft: usize, n_mels: usize) -> Vec<f32> {
     filters
 }
 
-fn window_values(kind: &str, len: usize) -> Vec<f32> {
+fn window_values(kind: Window, len: usize) -> Vec<f32> {
     match kind {
         // Periodic form: 2π·i/N (matches torch.hann_window(periodic=True) / NeMo)
-        "hann" | "hanning" => (0..len)
+        Window::Hann => (0..len)
             .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / len as f32).cos())
             .collect(),
-        "hamming" => (0..len)
+        Window::Hamming => (0..len)
             .map(|i| 0.54 - 0.46 * (2.0 * std::f32::consts::PI * i as f32 / len as f32).cos())
             .collect(),
-        "blackman" => (0..len)
+        Window::Blackman => (0..len)
             .map(|i| {
                 0.42 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / len as f32).cos()
                     + 0.08 * (4.0 * std::f32::consts::PI * i as f32 / len as f32).cos()
             })
             .collect(),
-        "bartlett" => (0..len)
+        Window::Bartlett => (0..len)
             .map(|i| {
                 let v = (i as f32 - (len as f32 - 1.0) / 2.0).abs();
                 1.0 - v / ((len as f32 - 1.0) / 2.0)
             })
             .collect(),
-        _ => vec![1.0; len],
+        Window::None => vec![1.0; len],
     }
 }
 
@@ -533,12 +637,12 @@ fn spectral_magnitude(bin: Complex<f32>, power: f64) -> f32 {
     }
 }
 
+/// Computes NeMo-style log-mel features for mono `samples` at
+/// `args.sample_rate()`, shaped `(1, frames, features)`.
+///
+/// Empty input gives zero frames.
 pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Result<Tensor> {
     let mut audio = samples.to_vec();
-    if args.pad_to > 0 && audio.len() < args.pad_to {
-        audio.resize(args.pad_to, args.pad_value as f32);
-    }
-
     if let Some(preemph) = args.preemph
         && audio.len() > 1
     {
@@ -550,18 +654,18 @@ pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Re
         audio = emphasized;
     }
 
-    let win_length = args.win_length();
-    let hop_length = args.hop_length();
+    let win_length = args.win_length;
+    let hop_length = args.hop_length;
     let n_fft = args.n_fft;
 
-    let window = window_values(&args.window, win_length);
+    let window = window_values(args.window, win_length);
     let pad = n_fft / 2;
     let padded = reflect_pad(&audio, pad);
 
     let frame_count = if padded.len() < win_length {
         0
     } else {
-        (padded.len() - win_length + hop_length) / hop_length
+        (padded.len() - win_length) / hop_length + 1
     };
 
     let n_fft_bins = n_fft / 2 + 1;
@@ -595,24 +699,27 @@ pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Re
         }
     }
 
-    if args.normalize == "per_feature" {
-        for mel_idx in 0..args.features {
-            let offset = mel_idx * frame_count;
-            let slice = &mel[offset..offset + frame_count];
-            let mean = slice.iter().sum::<f32>() / frame_count.max(1) as f32;
-            let var =
-                slice.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / frame_count.max(1) as f32;
-            let std = var.sqrt();
-            for v in &mut mel[offset..offset + frame_count] {
-                *v = (*v - mean) / (std + 1e-5);
+    match args.normalize {
+        Normalize::PerFeature => {
+            for mel_idx in 0..args.features {
+                let offset = mel_idx * frame_count;
+                let slice = &mel[offset..offset + frame_count];
+                let mean = slice.iter().sum::<f32>() / frame_count.max(1) as f32;
+                let var = slice.iter().map(|v| (v - mean).powi(2)).sum::<f32>()
+                    / frame_count.max(1) as f32;
+                let std = var.sqrt();
+                for v in &mut mel[offset..offset + frame_count] {
+                    *v = (*v - mean) / (std + 1e-5);
+                }
             }
         }
-    } else {
-        let mean = mel.iter().sum::<f32>() / mel.len().max(1) as f32;
-        let var = mel.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / mel.len().max(1) as f32;
-        let std = var.sqrt();
-        for v in &mut mel {
-            *v = (*v - mean) / (std + 1e-5);
+        Normalize::AllFeatures => {
+            let mean = mel.iter().sum::<f32>() / mel.len().max(1) as f32;
+            let var = mel.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / mel.len().max(1) as f32;
+            let std = var.sqrt();
+            for v in &mut mel {
+                *v = (*v - mean) / (std + 1e-5);
+            }
         }
     }
 
@@ -750,91 +857,153 @@ mod tests {
 
     #[test]
     fn window_hann_endpoints() {
-        let w = window_values("hann", 8);
+        let w = window_values(Window::Hann, 8);
         assert_eq!(w.len(), 8);
         assert!(w[0].abs() < 1e-6, "hann[0] should be ~0");
     }
 
     #[test]
-    fn window_unknown_returns_ones() {
-        let w = window_values("unknown_window", 4);
-        assert_eq!(w, vec![1.0; 4]);
+    fn window_none_is_rectangular() {
+        assert_eq!(window_values(Window::None, 4), vec![1.0; 4]);
     }
 
-    fn valid_preprocess_args() -> PreprocessArgs {
-        PreprocessArgs {
-            sample_rate: 16000,
-            normalize: "per_feature".to_string(),
-            window_size: 0.025,
-            window_stride: 0.01,
-            window: "hann".to_string(),
-            features: 80,
-            n_fft: 512,
-            dither: 0.0,
-            pad_to: 0,
-            pad_value: 0.0,
-            preemph: Some(0.97),
-            mag_power: 2.0,
-        }
+    /// A valid preprocessor section, like parakeet-ctc-0.6b's.
+    fn preprocessor_json() -> serde_json::Value {
+        serde_json::json!({
+            "sample_rate": 16000,
+            "normalize": "per_feature",
+            "window_size": 0.025,
+            "window_stride": 0.01,
+            "window": "hann",
+            "features": 80,
+            "n_fft": 512,
+            "dither": 1e-5,
+            "pad_to": 0,
+            "pad_value": 0.0,
+        })
+    }
+
+    fn parse_with(
+        key: &str,
+        value: serde_json::Value,
+    ) -> std::result::Result<PreprocessArgs, String> {
+        let mut json = preprocessor_json();
+        json[key] = value;
+        serde_json::from_value(json).map_err(|e| e.to_string())
+    }
+
+    fn assert_rejected(key: &str, value: serde_json::Value, needle: &str) {
+        let err =
+            parse_with(key, value.clone()).expect_err(&format!("{key} = {value} should fail"));
+        assert!(
+            err.contains(needle),
+            "{key} = {value}: error {err:?} lacks {needle:?}"
+        );
     }
 
     #[test]
     fn preprocess_args_valid() {
-        valid_preprocess_args().validate().unwrap();
+        let args: PreprocessArgs = serde_json::from_value(preprocessor_json()).unwrap();
+        assert_eq!(args.sample_rate(), 16000);
+        assert_eq!(args.win_length(), 400);
+        assert_eq!(args.hop_length(), 160);
+        assert_eq!(args.n_fft(), 512);
+        assert_eq!(args.features(), 80);
+        assert_eq!(args.window, Window::Hann);
+        assert_eq!(args.normalize, Normalize::PerFeature);
+    }
+
+    #[test]
+    fn preprocess_args_accepts_known_names() {
+        for (name, window) in [
+            ("hann", Window::Hann),
+            ("hanning", Window::Hann),
+            ("hamming", Window::Hamming),
+            ("blackman", Window::Blackman),
+            ("bartlett", Window::Bartlett),
+            ("none", Window::None),
+        ] {
+            assert_eq!(parse_with("window", name.into()).unwrap().window, window);
+        }
+        assert_eq!(
+            parse_with("normalize", "all_features".into())
+                .unwrap()
+                .normalize,
+            Normalize::AllFeatures
+        );
+    }
+
+    #[test]
+    fn preprocess_args_rejects_unknown_names() {
+        assert_rejected("window", "kaiser".into(), "unknown variant");
+        assert_rejected("normalize", "per_band".into(), "unknown variant");
     }
 
     #[test]
     fn preprocess_args_zero_sample_rate() {
-        let mut args = valid_preprocess_args();
-        args.sample_rate = 0;
-        assert!(args.validate().is_err());
+        assert_rejected("sample_rate", 0.into(), "sample_rate");
     }
 
     #[test]
     fn preprocess_args_non_power_of_two_nfft() {
-        let mut args = valid_preprocess_args();
-        args.n_fft = 400;
-        assert!(args.validate().is_err());
+        assert_rejected("n_fft", 400.into(), "n_fft");
+        assert_rejected("n_fft", 0.into(), "n_fft");
     }
 
     #[test]
     fn preprocess_args_window_longer_than_nfft() {
-        let mut args = valid_preprocess_args();
-        args.window_size = 0.064; // 1024 samples at 16 kHz
-        assert!(args.validate().is_err());
+        // 1024 samples at 16 kHz.
+        assert_rejected("window_size", 0.064.into(), "must not exceed n_fft");
     }
 
     #[test]
     fn preprocess_args_zero_features() {
-        let mut args = valid_preprocess_args();
-        args.features = 0;
-        assert!(args.validate().is_err());
+        assert_rejected("features", 0.into(), "features");
+    }
+
+    #[test]
+    fn preprocess_args_non_positive_durations() {
+        assert_rejected("window_size", 0.0.into(), "window_size");
+        assert_rejected("window_stride", (-0.01).into(), "window_stride");
+    }
+
+    /// Positive durations shorter than one sample truncate to zero samples.
+    #[test]
+    fn preprocess_args_sub_sample_lengths() {
+        assert_rejected("window_stride", 1e-5.into(), "shorter than one sample");
+        assert_rejected("window_size", 1e-5.into(), "shorter than one sample");
+    }
+
+    #[test]
+    fn preprocess_args_rejects_pad_to() {
+        assert_rejected("pad_to", 16.into(), "pad_to");
+    }
+
+    /// `dither` and `pad_value` are optional and ignored, as in
+    /// parakeet-tdt_ctc-110m's config, which omits `pad_value`.
+    #[test]
+    fn preprocess_args_ignores_dither_and_pad_value() {
+        let mut json = preprocessor_json();
+        let map = json.as_object_mut().unwrap();
+        map.remove("dither");
+        map.remove("pad_value");
+        let _: PreprocessArgs = serde_json::from_value(json).unwrap();
     }
 
     #[test]
     fn get_logmel_produces_correct_shape() {
-        let sr = 16000;
-        let args = PreprocessArgs {
-            sample_rate: sr,
-            normalize: "per_feature".to_string(),
-            window_size: 0.025,
-            window_stride: 0.01,
-            window: "hann".to_string(),
-            features: 80,
-            n_fft: 512,
-            dither: 0.0,
-            pad_to: 0,
-            pad_value: 0.0,
-            preemph: Some(0.97),
-            mag_power: 2.0,
-        };
-        let audio = vec![0.0f32; sr];
-        let device = Device::Cpu;
-        let mel = get_logmel(&audio, &args, &device).unwrap();
-        let (b, t, f) = mel.dims3().unwrap();
-        assert_eq!(b, 1);
-        assert_eq!(f, 80);
-        assert!(t > 0, "expected positive time frames, got {t}");
+        let args: PreprocessArgs = serde_json::from_value(preprocessor_json()).unwrap();
+        let audio = vec![0.0f32; 16000];
+        let mel = get_logmel(&audio, &args, &Device::Cpu).unwrap();
+        // One frame per hop, plus one: centered frames on 16,000 samples.
+        assert_eq!(mel.dims3().unwrap(), (1, 101, 80));
+    }
+
+    #[test]
+    fn get_logmel_empty_input_has_no_frames() {
+        let args: PreprocessArgs = serde_json::from_value(preprocessor_json()).unwrap();
+        let mel = get_logmel(&[], &args, &Device::Cpu).unwrap();
+        assert_eq!(mel.dims3().unwrap(), (1, 0, 80));
     }
 
     fn sine(freq: f64, sr: usize, len: usize) -> Vec<f32> {

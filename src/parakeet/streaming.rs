@@ -156,7 +156,7 @@ impl<'a> StreamingParakeet<'a> {
         // audio instead of padding, and skip those frames next time. Whole
         // hops keep the recomputed frames on the same sample grid.
         let first_kept = skip + total_mel - keep_mel;
-        let start_frame = first_kept.saturating_sub((pre.n_fft / 2).div_ceil(hop));
+        let start_frame = first_kept.saturating_sub((pre.n_fft() / 2).div_ceil(hop));
         self.audio_carryover = full_audio[start_frame * hop..].to_vec();
         self.carryover_skip = first_kept - start_frame;
 
@@ -181,7 +181,7 @@ impl<'a> StreamingParakeet<'a> {
 
         // The decoder times tokens from the first frame it sees, which is the
         // first frame not yet committed. Shift them to stream time.
-        let frame_secs = (subsampling * hop) as f64 / pre.sample_rate as f64;
+        let frame_secs = (subsampling * hop) as f64 / pre.sample_rate() as f64;
         shift_tokens(&mut finalized, self.committed_frames as f64 * frame_secs);
         shift_tokens(
             &mut draft,
