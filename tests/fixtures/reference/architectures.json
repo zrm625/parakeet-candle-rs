@@ -1,0 +1,667 @@
+{
+  "generator": "tests/fixtures/generate_reference.py --architectures",
+  "versions": {
+    "parakeet-mlx": "0.7.0",
+    "mlx": "0.32.4",
+    "mlx-cpu": "0.32.4",
+    "numpy": "2.5.5"
+  },
+  "dtype": "float32",
+  "device": "cpu",
+  "audio": "librivox_7s.flac",
+  "models": [
+    {
+      "model_id": "mlx-community/parakeet-rnnt-0.6b",
+      "model_revision": "3345306d07196a53242f9b00c0af75b177da5697",
+      "architecture": "rnnt",
+      "greedy": {
+        "text": "this is a librivox recording all librivox recordings are in the public domain",
+        "tokens": [
+          {
+            "id": 77,
+            "text": " this",
+            "start": 1.2,
+            "duration": 0.08,
+            "confidence": 0.9997928142547607
+          },
+          {
+            "id": 58,
+            "text": " is",
+            "start": 1.44,
+            "duration": 0.08,
+            "confidence": 0.972144365310669
+          },
+          {
+            "id": 3,
+            "text": " a",
+            "start": 1.6,
+            "duration": 0.08,
+            "confidence": 0.9468868374824524
+          },
+          {
+            "id": 99,
+            "text": " li",
+            "start": 1.76,
+            "duration": 0.08,
+            "confidence": 0.9998719096183777
+          },
+          {
+            "id": 1016,
+            "text": "b",
+            "start": 1.84,
+            "duration": 0.08,
+            "confidence": 0.985081136226654
+          },
+          {
+            "id": 167,
+            "text": "ri",
+            "start": 2.0,
+            "duration": 0.08,
+            "confidence": 0.9997742176055908
+          },
+          {
+            "id": 1017,
+            "text": "v",
+            "start": 2.16,
+            "duration": 0.08,
+            "confidence": 0.9999476075172424
+          },
+          {
+            "id": 1000,
+            "text": "o",
+            "start": 2.24,
+            "duration": 0.08,
+            "confidence": 0.920343279838562
+          },
+          {
+            "id": 1021,
+            "text": "x",
+            "start": 2.4,
+            "duration": 0.08,
+            "confidence": 0.9996224045753479
+          },
+          {
+            "id": 975,
+            "text": " record",
+            "start": 2.56,
+            "duration": 0.08,
+            "confidence": 0.9998509883880615
+          },
+          {
+            "id": 21,
+            "text": "ing",
+            "start": 2.88,
+            "duration": 0.08,
+            "confidence": 0.9760847687721252
+          },
+          {
+            "id": 142,
+            "text": " all",
+            "start": 3.52,
+            "duration": 0.08,
+            "confidence": 0.9009308218955994
+          },
+          {
+            "id": 99,
+            "text": " li",
+            "start": 3.84,
+            "duration": 0.08,
+            "confidence": 0.9998730421066284
+          },
+          {
+            "id": 1016,
+            "text": "b",
+            "start": 4.0,
+            "duration": 0.08,
+            "confidence": 0.9999765753746033
+          },
+          {
+            "id": 167,
+            "text": "ri",
+            "start": 4.08,
+            "duration": 0.08,
+            "confidence": 0.9967608451843262
+          },
+          {
+            "id": 1017,
+            "text": "v",
+            "start": 4.24,
+            "duration": 0.08,
+            "confidence": 0.9998832941055298
+          },
+          {
+            "id": 1000,
+            "text": "o",
+            "start": 4.32,
+            "duration": 0.08,
+            "confidence": 0.9041677713394165
+          },
+          {
+            "id": 1021,
+            "text": "x",
+            "start": 4.4,
+            "duration": 0.08,
+            "confidence": 0.9384638071060181
+          },
+          {
+            "id": 975,
+            "text": " record",
+            "start": 4.64,
+            "duration": 0.08,
+            "confidence": 0.9999305605888367
+          },
+          {
+            "id": 687,
+            "text": "ings",
+            "start": 4.88,
+            "duration": 0.08,
+            "confidence": 0.9999291896820068
+          },
+          {
+            "id": 103,
+            "text": " are",
+            "start": 5.12,
+            "duration": 0.08,
+            "confidence": 0.9999433755874634
+          },
+          {
+            "id": 35,
+            "text": " in",
+            "start": 5.28,
+            "duration": 0.08,
+            "confidence": 0.9998934268951416
+          },
+          {
+            "id": 5,
+            "text": " the",
+            "start": 5.36,
+            "duration": 0.08,
+            "confidence": 0.9988494515419006
+          },
+          {
+            "id": 887,
+            "text": " pub",
+            "start": 5.5200000000000005,
+            "duration": 0.08,
+            "confidence": 0.9999966621398926
+          },
+          {
+            "id": 569,
+            "text": "lic",
+            "start": 5.6000000000000005,
+            "duration": 0.08,
+            "confidence": 0.9993883371353149
+          },
+          {
+            "id": 26,
+            "text": " d",
+            "start": 5.76,
+            "duration": 0.08,
+            "confidence": 0.9998550415039062
+          },
+          {
+            "id": 44,
+            "text": "om",
+            "start": 5.84,
+            "duration": 0.08,
+            "confidence": 0.9000512361526489
+          },
+          {
+            "id": 164,
+            "text": "ain",
+            "start": 6.08,
+            "duration": 0.08,
+            "confidence": 0.9999857544898987
+          }
+        ]
+      }
+    },
+    {
+      "model_id": "mlx-community/parakeet-ctc-0.6b",
+      "model_revision": "cab8442993d67d7343d5d41971203cf663dc7009",
+      "architecture": "ctc",
+      "greedy": {
+        "text": "this is a librivox recording all librivox recordings are in the public domain",
+        "tokens": [
+          {
+            "id": 77,
+            "text": " this",
+            "start": 1.2,
+            "duration": 0.24,
+            "confidence": 0.9985525012016296
+          },
+          {
+            "id": 58,
+            "text": " is",
+            "start": 1.44,
+            "duration": 0.24,
+            "confidence": 0.9924384355545044
+          },
+          {
+            "id": 3,
+            "text": " a",
+            "start": 1.68,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9978060126304626
+          },
+          {
+            "id": 99,
+            "text": " li",
+            "start": 1.76,
+            "duration": 0.15999999999999992,
+            "confidence": 0.9978271722793579
+          },
+          {
+            "id": 1016,
+            "text": "b",
+            "start": 1.92,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9997087121009827
+          },
+          {
+            "id": 167,
+            "text": "ri",
+            "start": 2.0,
+            "duration": 0.16000000000000014,
+            "confidence": 0.9958449006080627
+          },
+          {
+            "id": 1017,
+            "text": "v",
+            "start": 2.16,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9810137152671814
+          },
+          {
+            "id": 1000,
+            "text": "o",
+            "start": 2.24,
+            "duration": 0.1599999999999997,
+            "confidence": 0.9826136827468872
+          },
+          {
+            "id": 1021,
+            "text": "x",
+            "start": 2.4,
+            "duration": 0.16000000000000014,
+            "confidence": 0.9996314644813538
+          },
+          {
+            "id": 975,
+            "text": " record",
+            "start": 2.56,
+            "duration": 0.31999999999999984,
+            "confidence": 0.9974000453948975
+          },
+          {
+            "id": 21,
+            "text": "ing",
+            "start": 2.88,
+            "duration": 0.7200000000000002,
+            "confidence": 0.9999513626098633
+          },
+          {
+            "id": 142,
+            "text": " all",
+            "start": 3.6,
+            "duration": 0.23999999999999977,
+            "confidence": 0.9963177442550659
+          },
+          {
+            "id": 99,
+            "text": " li",
+            "start": 3.84,
+            "duration": 0.16000000000000014,
+            "confidence": 0.9983857274055481
+          },
+          {
+            "id": 1016,
+            "text": "b",
+            "start": 4.0,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9996175765991211
+          },
+          {
+            "id": 167,
+            "text": "ri",
+            "start": 4.08,
+            "duration": 0.16000000000000014,
+            "confidence": 0.9955947399139404
+          },
+          {
+            "id": 1017,
+            "text": "v",
+            "start": 4.24,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9767540097236633
+          },
+          {
+            "id": 1000,
+            "text": "o",
+            "start": 4.32,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9984305500984192
+          },
+          {
+            "id": 1021,
+            "text": "x",
+            "start": 4.4,
+            "duration": 0.16000000000000014,
+            "confidence": 0.9988735914230347
+          },
+          {
+            "id": 975,
+            "text": " record",
+            "start": 4.5600000000000005,
+            "duration": 0.3199999999999994,
+            "confidence": 0.9877832531929016
+          },
+          {
+            "id": 687,
+            "text": "ings",
+            "start": 4.88,
+            "duration": 0.16000000000000014,
+            "confidence": 0.999371349811554
+          },
+          {
+            "id": 103,
+            "text": " are",
+            "start": 5.04,
+            "duration": 0.16000000000000014,
+            "confidence": 0.9954549670219421
+          },
+          {
+            "id": 35,
+            "text": " in",
+            "start": 5.2,
+            "duration": 0.16000000000000014,
+            "confidence": 0.989315390586853
+          },
+          {
+            "id": 5,
+            "text": " the",
+            "start": 5.36,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9972050189971924
+          },
+          {
+            "id": 887,
+            "text": " pub",
+            "start": 5.44,
+            "duration": 0.23999999999999932,
+            "confidence": 0.9505972862243652
+          },
+          {
+            "id": 569,
+            "text": "lic",
+            "start": 5.68,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9999870657920837
+          },
+          {
+            "id": 26,
+            "text": " d",
+            "start": 5.76,
+            "duration": 0.16000000000000014,
+            "confidence": 0.9961474537849426
+          },
+          {
+            "id": 44,
+            "text": "om",
+            "start": 5.92,
+            "duration": 0.16000000000000014,
+            "confidence": 0.9997560381889343
+          },
+          {
+            "id": 164,
+            "text": "ain",
+            "start": 6.08,
+            "duration": 0.08000000000000007,
+            "confidence": 0.9999740123748779
+          }
+        ]
+      }
+    },
+    {
+      "model_id": "mlx-community/parakeet-tdt_ctc-110m",
+      "model_revision": "d62547387c356a1ab6bb3d85d98b2103f655282e",
+      "architecture": "tdt_ctc",
+      "greedy": {
+        "text": "This is a Librivox recording. All Librivox recordings are in the public domain.",
+        "tokens": [
+          {
+            "id": 337,
+            "text": " This",
+            "start": 1.28,
+            "duration": 0.16,
+            "confidence": 0.9969670176506042
+          },
+          {
+            "id": 59,
+            "text": " is",
+            "start": 1.44,
+            "duration": 0.16,
+            "confidence": 0.9988670945167542
+          },
+          {
+            "id": 3,
+            "text": " a",
+            "start": 1.6,
+            "duration": 0.08,
+            "confidence": 0.9847507476806641
+          },
+          {
+            "id": 199,
+            "text": " L",
+            "start": 1.68,
+            "duration": 0.16,
+            "confidence": 0.9332874417304993
+          },
+          {
+            "id": 681,
+            "text": "ib",
+            "start": 1.84,
+            "duration": 0.08,
+            "confidence": 0.9368460774421692
+          },
+          {
+            "id": 94,
+            "text": "ri",
+            "start": 2.0,
+            "duration": 0.08,
+            "confidence": 0.7895436882972717
+          },
+          {
+            "id": 989,
+            "text": "v",
+            "start": 2.16,
+            "duration": 0.08,
+            "confidence": 0.9530075192451477
+          },
+          {
+            "id": 969,
+            "text": "o",
+            "start": 2.32,
+            "duration": 0.08,
+            "confidence": 0.9329126477241516
+          },
+          {
+            "id": 996,
+            "text": "x",
+            "start": 2.4,
+            "duration": 0.08,
+            "confidence": 0.9671202301979065
+          },
+          {
+            "id": 644,
+            "text": " rec",
+            "start": 2.64,
+            "duration": 0.16,
+            "confidence": 0.9766867756843567
+          },
+          {
+            "id": 478,
+            "text": "ord",
+            "start": 2.8000000000000003,
+            "duration": 0.08,
+            "confidence": 0.9493407011032104
+          },
+          {
+            "id": 21,
+            "text": "ing",
+            "start": 3.04,
+            "duration": 0.16,
+            "confidence": 0.9998741149902344
+          },
+          {
+            "id": 986,
+            "text": ".",
+            "start": 3.44,
+            "duration": 0.16,
+            "confidence": 0.9452987909317017
+          },
+          {
+            "id": 711,
+            "text": " All",
+            "start": 3.6,
+            "duration": 0.08,
+            "confidence": 0.9972336292266846
+          },
+          {
+            "id": 199,
+            "text": " L",
+            "start": 3.7600000000000002,
+            "duration": 0.16,
+            "confidence": 0.9577042460441589
+          },
+          {
+            "id": 681,
+            "text": "ib",
+            "start": 3.92,
+            "duration": 0.08,
+            "confidence": 0.9358884692192078
+          },
+          {
+            "id": 94,
+            "text": "ri",
+            "start": 4.08,
+            "duration": 0.08,
+            "confidence": 0.7855605483055115
+          },
+          {
+            "id": 989,
+            "text": "v",
+            "start": 4.24,
+            "duration": 0.08,
+            "confidence": 0.9396041631698608
+          },
+          {
+            "id": 969,
+            "text": "o",
+            "start": 4.32,
+            "duration": 0.08,
+            "confidence": 0.910225510597229
+          },
+          {
+            "id": 996,
+            "text": "x",
+            "start": 4.4,
+            "duration": 0.08,
+            "confidence": 0.9311879873275757
+          },
+          {
+            "id": 644,
+            "text": " rec",
+            "start": 4.64,
+            "duration": 0.16,
+            "confidence": 0.9956533908843994
+          },
+          {
+            "id": 478,
+            "text": "ord",
+            "start": 4.8,
+            "duration": 0.16,
+            "confidence": 0.9999982118606567
+          },
+          {
+            "id": 721,
+            "text": "ings",
+            "start": 4.96,
+            "duration": 0.16,
+            "confidence": 0.9956092834472656
+          },
+          {
+            "id": 111,
+            "text": " are",
+            "start": 5.12,
+            "duration": 0.16,
+            "confidence": 0.9999032020568848
+          },
+          {
+            "id": 36,
+            "text": " in",
+            "start": 5.28,
+            "duration": 0.08,
+            "confidence": 0.9996693134307861
+          },
+          {
+            "id": 6,
+            "text": " the",
+            "start": 5.36,
+            "duration": 0.08,
+            "confidence": 0.9987396597862244
+          },
+          {
+            "id": 26,
+            "text": " p",
+            "start": 5.44,
+            "duration": 0.16,
+            "confidence": 0.9955248832702637
+          },
+          {
+            "id": 540,
+            "text": "ub",
+            "start": 5.6000000000000005,
+            "duration": 0.08,
+            "confidence": 0.9999996423721313
+          },
+          {
+            "id": 603,
+            "text": "lic",
+            "start": 5.68,
+            "duration": 0.16,
+            "confidence": 0.9999780058860779
+          },
+          {
+            "id": 29,
+            "text": " d",
+            "start": 5.84,
+            "duration": 0.08,
+            "confidence": 0.9995962977409363
+          },
+          {
+            "id": 42,
+            "text": "om",
+            "start": 5.92,
+            "duration": 0.08,
+            "confidence": 0.9981068968772888
+          },
+          {
+            "id": 169,
+            "text": "ain",
+            "start": 6.08,
+            "duration": 0.08,
+            "confidence": 0.9431262016296387
+          },
+          {
+            "id": 986,
+            "text": ".",
+            "start": 6.32,
+            "duration": 0.24,
+            "confidence": 0.899491012096405
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -15,6 +15,7 @@ use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
 use parakeet_candle_rs::parakeet::{
     AlignedResult, AlignedSentence, AlignedToken, Architecture, Beam, ChunkProgress, Chunking,
     Decoding, DecodingConfig, Greedy, ParakeetModel, from_config_value, get_logmel, load_audio,
+    parse_config,
 };
 
 use candle::utils::{cuda_is_available, metal_is_available};
@@ -394,7 +395,7 @@ fn main() -> Result<()> {
     if args.debug {
         debug_log!(t0, "config loaded from {}", config_path.display());
     }
-    let config: serde_json::Value = serde_json::from_reader(File::open(&config_path)?)?;
+    let config = parse_config(&std::fs::read_to_string(&config_path)?)?;
 
     if args.debug {
         debug_log!(t0, "fetching model weights from {}", args.model_id);

@@ -13,17 +13,18 @@
 //! The first run downloads `mlx-community/parakeet-tdt-0.6b-v3` (about 2.5 GB)
 //! at the revision the fixtures were generated from.
 
+mod common;
+
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 
 use candle::{DType, Device, IndexOp, Tensor};
-use candle_nn::VarBuilder;
-use hf_hub::{HFClientSync, split_id};
 use parakeet_candle_rs::parakeet::{
     AlignedResult, AlignedToken, Architecture, Beam, Decoding, DecodingConfig, ParakeetModel,
-    PreprocessArgs, StreamingAttention, StreamingConfig, from_config_value, get_logmel, load_audio,
+    PreprocessArgs, StreamingAttention, StreamingConfig, get_logmel, load_audio,
 };
 use serde::Deserialize;
+
+use common::{fixture_dir, load_pinned_model, word_edits};
 
 // Tolerances. Each one is justified next to the assertion that uses it.
 
@@ -44,10 +45,6 @@ const CONFIDENCE_ABS: f64 = 1e-4;
 /// decoding paths give bit-identical frame indices; 1e-6 only absorbs the
 /// f32/f64 formatting difference.
 const TIME_ABS: f64 = 1e-6;
-
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reference")
-}
 
 #[derive(Debug, Deserialize)]
 struct Reference {
@@ -179,22 +176,6 @@ fn diff(actual: &Tensor, expected: &Tensor) -> Diff {
     }
 }
 
-/// Word-level edit distance of `hyp` from `reference`.
-fn word_edits(reference: &str, hyp: &str) -> usize {
-    let r: Vec<&str> = reference.split_whitespace().collect();
-    let h: Vec<&str> = hyp.split_whitespace().collect();
-    let mut prev: Vec<usize> = (0..=h.len()).collect();
-    for (i, rw) in r.iter().enumerate() {
-        let mut cur = vec![i + 1; h.len() + 1];
-        for (j, hw) in h.iter().enumerate() {
-            let sub = prev[j] + usize::from(rw != hw);
-            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
-    }
-    prev[h.len()]
-}
-
 // ---------------------------------------------------------------------------
 // Default tests: no model weights needed.
 // ---------------------------------------------------------------------------
@@ -251,23 +232,7 @@ fn logmel_matches_reference() {
 // ---------------------------------------------------------------------------
 
 fn load_model(reference: &Reference) -> ParakeetModel {
-    let api = HFClientSync::new().unwrap();
-    let (owner, name) = split_id(&reference.model_id);
-    let repo = api.model(owner, name);
-    let fetch = |filename: &str| -> PathBuf {
-        repo.download_file()
-            .filename(filename)
-            .revision(reference.model_revision.clone())
-            .send()
-            .unwrap_or_else(|e| panic!("download {filename}: {e}"))
-    };
-    let config: serde_json::Value =
-        serde_json::from_reader(std::fs::File::open(fetch("config.json")).unwrap()).unwrap();
-    let weights = fetch("model.safetensors");
-    // SAFETY: the Hub cache file is not modified while mapped.
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, &Device::Cpu) }
-        .unwrap();
-    from_config_value(config, vb).unwrap()
+    load_pinned_model(&reference.model_id, &reference.model_revision)
 }
 
 /// Compares token ids and text exactly, and timing and confidence within the

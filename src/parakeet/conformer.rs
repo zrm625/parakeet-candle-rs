@@ -122,22 +122,24 @@ struct Convolution {
     padding: usize,
 }
 
+/// Loads a Conv1d weight as `(out_ch, in_ch, k)`. NeMo checkpoints store
+/// it in that layout and MLX checkpoints as `(out_ch, k, in_ch)`.
+pub(crate) fn load_conv1d_weight(
+    vb: &VarBuilder,
+    name: &str,
+    out_ch: usize,
+    in_ch: usize,
+    k: usize,
+) -> Result<Tensor> {
+    if let Ok(weight) = vb.get((out_ch, in_ch, k), name) {
+        return Ok(weight);
+    }
+    let weight = vb.get((out_ch, k, in_ch), name)?;
+    weight.permute((0, 2, 1))
+}
+
 impl Convolution {
     fn load(args: &ConformerArgs, vb: VarBuilder) -> Result<Self> {
-        fn load_conv1d_weight(
-            vb: &VarBuilder,
-            name: &str,
-            out_ch: usize,
-            in_ch: usize,
-            k: usize,
-        ) -> Result<Tensor> {
-            if let Ok(weight) = vb.get((out_ch, in_ch, k), name) {
-                return Ok(weight);
-            }
-            let weight = vb.get((out_ch, k, in_ch), name)?;
-            weight.permute((0, 2, 1))
-        }
-
         let padding = (args.conv_kernel_size - 1) / 2;
         let cfg_pw = Conv1dConfig {
             padding: 0,

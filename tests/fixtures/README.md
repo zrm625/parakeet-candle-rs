@@ -12,6 +12,7 @@ this crate follows module by module. The fixtures in `reference/` come from
 | `reference/librivox_7s.flac` | 7.0 s, 16 kHz mono s16 speech clip (117 KB). |
 | `reference/tensors.safetensors` | Reference log-mel (f16), eight full encoder frames, and per-frame and per-channel encoder statistics (f32). |
 | `reference/reference.json` | Versions, model revision, preprocessor config, audio checksums, and the greedy, beam, and streaming transcripts with token ids, timestamps, and confidences. |
+| `reference/architectures.json` | Greedy transcripts of the clip, with tokens, from the RNNT, CTC, and TDT-CTC models, for `tests/architectures.rs`. |
 | `generate_reference.py` | Generator. |
 | `requirements.txt` | Exact Python package versions used for the committed fixtures. |
 
@@ -49,13 +50,34 @@ MP3 differently; the generator then stops instead of writing new goldens.
 - **Encoder input:** the encoder runs on the f16-rounded mel that the Rust
   tests read. The reference encoder output is therefore exact for that input.
 
+## Other architectures
+
+`tests/architectures.rs` has smoke tests for the other architectures the
+README lists. Each one transcribes the clip end to end with a real model and
+compares the text with `reference/architectures.json`:
+
+| Model | Architecture | Revision |
+| --- | --- | --- |
+| `mlx-community/parakeet-rnnt-0.6b` | RNNT | `3345306d07196a53242f9b00c0af75b177da5697` |
+| `mlx-community/parakeet-ctc-0.6b` | CTC | `cab8442993d67d7343d5d41971203cf663dc7009` |
+| `mlx-community/parakeet-tdt_ctc-110m` | TDT-CTC | `d62547387c356a1ab6bb3d85d98b2103f655282e` |
+
+The references come from the same parakeet-mlx setup as above: float32,
+CPU, and the true STFT magnitude. parakeet-mlx runs each model on the
+full-precision log-mel of the clip, as the Rust tests do. The tests allow
+one word edit, because these tests check that each architecture loads and
+decodes, not numerical parity. On the reference machine the Rust
+transcripts match exactly.
+
 ## Run the tests
 
 The audio and log-mel tests run with `cargo test`. The model tests need the
-weights (about 2.5 GB, downloaded once into the Hugging Face cache):
+weights (about 2.5 GB for the TDT model, and 5.4 GB more for the other three,
+downloaded once into the Hugging Face cache):
 
 ```sh
 cargo test --release --test reference_parity -- --ignored --nocapture
+cargo test --release --test architectures -- --ignored --nocapture
 ```
 
 ## Regenerate the fixtures
@@ -66,7 +88,11 @@ Use a throwaway virtual environment outside the repository:
 uv venv -p 3.12 /tmp/parakeet-ref
 VIRTUAL_ENV=/tmp/parakeet-ref uv pip install -r tests/fixtures/requirements.txt
 /tmp/parakeet-ref/bin/python -I tests/fixtures/generate_reference.py
+/tmp/parakeet-ref/bin/python -I tests/fixtures/generate_reference.py --architectures
 ```
+
+The first command writes `reference.json` and `tensors.safetensors`. The
+second writes only `architectures.json`.
 
 To rebuild the clip from the source MP3 as well (needs ffmpeg), add
 `--source-mp3 path/to/art_of_war_01-02_sun_tzu_64kb.mp3`. A run takes about

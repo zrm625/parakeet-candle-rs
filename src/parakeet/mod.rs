@@ -28,6 +28,6 @@ pub use chunking::{ChunkProgress, Chunking};
 pub use model::{Decoding, DecodingConfig, Greedy};
 pub use tdt::Beam;
 // Model loading and inference.
-pub use model::{Architecture, ParakeetModel, from_config_value};
+pub use model::{Architecture, ParakeetModel, from_config_value, parse_config};
 // Incremental transcription with an encoder cache.
 pub use streaming::{StreamingAttention, StreamingConfig, StreamingParakeet};

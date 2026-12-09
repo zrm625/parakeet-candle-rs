@@ -4,8 +4,9 @@
 //! The public API lives in [`parakeet`]:
 //!
 //! - [`from_config_value`](parakeet::from_config_value) loads a
-//!   [`ParakeetModel`](parakeet::ParakeetModel) from a NeMo `config.json` and
-//!   its safetensors weights.
+//!   [`ParakeetModel`](parakeet::ParakeetModel) from a NeMo `config.json`,
+//!   read with [`parse_config`](parakeet::parse_config), and its safetensors
+//!   weights.
 //! - [`ParakeetModel::transcribe`](parakeet::ParakeetModel::transcribe)
 //!   transcribes an audio file held in memory, optionally in overlapping
 //!   windows described by [`Chunking`](parakeet::Chunking).
@@ -32,12 +33,11 @@
 //! ```no_run
 //! use candle::{DType, Device};
 //! use candle_nn::VarBuilder;
-//! use parakeet_candle_rs::parakeet::{Chunking, DecodingConfig, from_config_value};
+//! use parakeet_candle_rs::parakeet::{Chunking, DecodingConfig, from_config_value, parse_config};
 //!
 //! # fn main() -> anyhow::Result<()> {
 //! let device = Device::Cpu;
-//! let config: serde_json::Value =
-//!     serde_json::from_reader(std::fs::File::open("config.json")?)?;
+//! let config = parse_config(&std::fs::read_to_string("config.json")?)?;
 //! // SAFETY: the weights file is not modified while it is memory-mapped.
 //! let vb = unsafe {
 //!     VarBuilder::from_mmaped_safetensors(&["model.safetensors"], DType::F32, &device)?
