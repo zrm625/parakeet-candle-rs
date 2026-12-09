@@ -1,6 +1,8 @@
 //! Token-and-duration transducer (TDT) decoding.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::ops::Deref;
 
 use candle::{D, IndexOp, Result, Tensor};
 use candle_nn::ops::log_softmax;
@@ -10,12 +12,46 @@ use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, confidence_fro
 use crate::parakeet::model::{Beam, Decoding, DecodingConfig};
 use crate::parakeet::tokenizer;
 
+/// The frames each TDT duration output advances, from `decoding.durations`.
+///
+/// Never empty, and at least one entry is non-zero, so some duration always
+/// makes progress.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "Vec<usize>")]
+pub(crate) struct Durations(Vec<usize>);
+
+impl TryFrom<Vec<usize>> for Durations {
+    type Error = String;
+
+    fn try_from(durations: Vec<usize>) -> std::result::Result<Self, String> {
+        if durations.is_empty() {
+            return Err("decoding.durations must not be empty".to_string());
+        }
+        if durations.iter().all(|&d| d == 0) {
+            return Err(format!(
+                "decoding.durations must contain a non-zero duration, got {durations:?}"
+            ));
+        }
+        Ok(Self(durations))
+    }
+}
+
+impl Deref for Durations {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TdtDecoder {
     pub(crate) transducer: Transducer,
     pub(crate) vocabulary: Vec<String>,
-    pub(crate) durations: Vec<usize>,
-    pub(crate) max_symbols: Option<usize>,
+    /// One per duration output of the joint network.
+    pub(crate) durations: Durations,
+    /// The most tokens one frame may emit before decoding moves on.
+    pub(crate) max_symbols: NonZeroUsize,
     pub(crate) time_ratio: f64,
 }
 
@@ -55,7 +91,8 @@ impl TdtDecoder {
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
         let length = feature.dim(1)?;
         let tr = self.time_ratio;
-        let vocab_size = self.vocabulary.len() + 1;
+        let blank = self.vocabulary.len();
+        let vocab_size = blank + 1;
         let mut hypothesis = Vec::new();
         let mut step = 0usize;
         let mut new_symbols = 0usize;
@@ -69,40 +106,38 @@ impl TdtDecoder {
             let duration_logits = out.joint_out.i((0, 0, 0, vocab_size..))?;
 
             let pred_token = token_logits.argmax(D::Minus1)?.to_vec0::<u32>()? as usize;
-            let decision = (duration_logits.argmax(D::Minus1)?.to_vec0::<u32>()? as usize)
-                .min(self.durations.len() - 1);
+            // In range: the joint has one extra output per duration.
+            let decision = duration_logits.argmax(D::Minus1)?.to_vec0::<u32>()? as usize;
+            let duration = self.durations[decision];
+            let is_blank = pred_token == blank;
 
-            let confidence = confidence_from_logits(&token_logits, vocab_size)?;
-
-            if pred_token != self.vocabulary.len() {
+            if !is_blank {
+                let confidence = confidence_from_logits(&token_logits, vocab_size)?;
                 hypothesis.push(AlignedToken::new(
                     pred_token,
-                    tokenizer::decode(&[pred_token], &self.vocabulary),
+                    tokenizer::token_text(pred_token, &self.vocabulary)?,
                     step as f64 * tr,
-                    self.durations[decision] as f64 * tr,
+                    duration as f64 * tr,
                     confidence,
                 ));
                 state = out.emit(pred_token);
                 new_symbols += 1;
             }
 
-            let duration = self.durations[decision];
-            step += duration;
-            let mut forced_advance = false;
-            if duration != 0 {
-                new_symbols = 0;
-            } else if let Some(max_symbols) = self.max_symbols
-                && new_symbols >= max_symbols
-            {
-                step += 1;
-                forced_advance = true;
+            // A zero duration stays on the frame. A blank leaves the state
+            // unchanged, so staying would repeat it; like NeMo, advance one
+            // frame instead. A frame that has emitted `max_symbols` tokens
+            // also advances one frame.
+            let forced_advance =
+                duration == 0 && (is_blank || new_symbols >= self.max_symbols.get());
+            let advance = if forced_advance { 1 } else { duration };
+            if advance != 0 {
                 new_symbols = 0;
             }
+            step = step.saturating_add(advance);
             if config.debug_decode {
-                let is_blank = pred_token == self.vocabulary.len();
                 eprintln!(
-                    "debug: step={step_before} token_id={pred_token} blank={is_blank} duration={duration} step_advance={} forced_advance={forced_advance}",
-                    step - step_before
+                    "debug: step={step_before} token_id={pred_token} blank={is_blank} duration={duration} step_advance={advance} forced_advance={forced_advance}"
                 );
             }
         }
@@ -168,8 +203,7 @@ impl TdtDecoder {
                 });
                 token_idx.truncate(beam_token);
 
-                let mut dur_idx: Vec<usize> =
-                    (0..duration_logprobs.len().min(self.durations.len())).collect();
+                let mut dur_idx: Vec<usize> = (0..self.durations.len()).collect();
                 dur_idx.sort_by(|&a, &b| {
                     duration_logprobs[b]
                         .partial_cmp(&duration_logprobs[a])
@@ -186,14 +220,15 @@ impl TdtDecoder {
                     };
                     for decision in dur_idx.iter().copied() {
                         let duration = self.durations[decision];
+                        // Every zero-duration expansion, blank or not, counts
+                        // towards `max_symbols`, which bounds the expansions
+                        // on one frame. This matches parakeet-mlx.
                         let mut stuck = if duration != 0 { 0 } else { hyp.stuck + 1 };
-                        let step = if let Some(max_sym) = self.max_symbols
-                            && stuck >= max_sym
-                        {
+                        let step = if stuck >= self.max_symbols.get() {
                             stuck = 0;
                             hyp.step + 1
                         } else {
-                            hyp.step + duration
+                            hyp.step.saturating_add(duration)
                         };
 
                         let tokens = if is_blank {
@@ -202,7 +237,7 @@ impl TdtDecoder {
                             let mut h = hyp.tokens.clone();
                             h.push(AlignedToken::new(
                                 token,
-                                tokenizer::decode(&[token], &self.vocabulary),
+                                tokenizer::token_text(token, &self.vocabulary)?,
                                 hyp.step as f64 * tr,
                                 duration as f64 * tr,
                                 (token_logprobs[token] + duration_logprobs[decision]).exp() as f64,
@@ -287,5 +322,122 @@ impl TdtDecoder {
             );
         }
         Ok((best.tokens, best.state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parakeet::decoder::{finishes, test_features};
+    use crate::parakeet::model::Greedy;
+    use crate::parakeet::rnnt::{constant_transducer, frame_transducer};
+
+    /// A two-token TDT decoder (blank is id 2) with durations `[0, 1]`, whose
+    /// joint always picks `token` and duration index `duration`.
+    fn decoder(token: usize, duration: usize, max_symbols: usize) -> TdtDecoder {
+        decoder_with_durations(token, duration, max_symbols, vec![0, 1])
+    }
+
+    fn decoder_with_durations(
+        token: usize,
+        duration: usize,
+        max_symbols: usize,
+        durations: Vec<usize>,
+    ) -> TdtDecoder {
+        let mut joint_out = vec![0.0; 5];
+        joint_out[token] = 1.0;
+        joint_out[3 + duration] = 1.0;
+        TdtDecoder {
+            transducer: constant_transducer(&joint_out),
+            vocabulary: vec!["a".to_string(), "b".to_string()],
+            durations: Durations::try_from(durations).unwrap(),
+            max_symbols: NonZeroUsize::new(max_symbols).unwrap(),
+            time_ratio: 0.08,
+        }
+    }
+
+    fn decode(decoder: TdtDecoder, frames: usize, decoding: Decoding) -> Vec<AlignedToken> {
+        let config = DecodingConfig {
+            decoding,
+            ..DecodingConfig::default()
+        };
+        finishes(move || decoder.decode(&test_features(frames), &DecoderState::default(), &config))
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn greedy_token_with_zero_duration_emits_at_most_max_symbols_per_frame() {
+        let tokens = decode(decoder(0, 0, 3), 4, Decoding::Greedy(Greedy));
+        assert_eq!(tokens.len(), 4 * 3);
+        let starts: Vec<f64> = tokens.iter().map(|t| t.start / 0.08).collect();
+        assert_eq!(
+            starts
+                .iter()
+                .map(|s| s.round() as usize)
+                .collect::<Vec<_>>(),
+            [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]
+        );
+    }
+
+    #[test]
+    fn greedy_blank_with_zero_duration_advances_one_frame() {
+        let tokens = decode(decoder(2, 0, 3), 4, Decoding::Greedy(Greedy));
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn beam_with_zero_duration_emits_at_most_max_symbols_per_frame() {
+        // With a beam of one, every hypothesis takes duration 0.
+        let beam = Beam {
+            beam_size: 1,
+            ..Beam::default()
+        };
+        let tokens = decode(decoder(0, 0, 3), 4, Decoding::Beam(beam));
+        assert_eq!(tokens.len(), 4 * 3);
+    }
+
+    #[test]
+    fn huge_duration_ends_decoding_without_overflow() {
+        // Blank always wins. Frame 0 picks duration 1; later frames pick
+        // usize::MAX, which overflows `1 + usize::MAX` without saturation.
+        let decoder = || TdtDecoder {
+            transducer: frame_transducer(&[0.0, 0.0, 9.0, 1.0, 0.0], &[0.0, 0.0, 0.0, 0.0, 2.0]),
+            vocabulary: vec!["a".to_string(), "b".to_string()],
+            durations: Durations::try_from(vec![1, usize::MAX]).unwrap(),
+            max_symbols: NonZeroUsize::new(3).unwrap(),
+            time_ratio: 0.08,
+        };
+        let features = Tensor::from_vec(
+            vec![0.0f32, 0.0, 10.0, 0.0, 10.0, 0.0],
+            (1, 3, 2),
+            &candle::Device::Cpu,
+        )
+        .unwrap();
+        let beam = Decoding::Beam(Beam {
+            beam_size: 1,
+            ..Beam::default()
+        });
+        for decoding in [Decoding::Greedy(Greedy), beam] {
+            let decoder = decoder();
+            let features = features.clone();
+            let config = DecodingConfig {
+                decoding,
+                ..DecodingConfig::default()
+            };
+            let (tokens, _) =
+                finishes(move || decoder.decode(&features, &DecoderState::default(), &config))
+                    .unwrap();
+            assert!(tokens.is_empty());
+        }
+    }
+
+    #[test]
+    fn durations_must_make_progress() {
+        let err = Durations::try_from(vec![]).unwrap_err();
+        assert_eq!(err, "decoding.durations must not be empty");
+        let err = Durations::try_from(vec![0, 0]).unwrap_err();
+        assert!(err.contains("must contain a non-zero duration"), "{err}");
+        assert_eq!(&*Durations::try_from(vec![0, 2]).unwrap(), [0, 2]);
     }
 }

@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use candle::{Device, Result, Tensor};
@@ -13,7 +14,7 @@ use crate::parakeet::ctc::{AuxCTCArgs, ConvASRDecoder, ConvASRDecoderArgs, CtcDe
 use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, decode_frames};
 use crate::parakeet::rnnt::{JointArgs, JointNetwork, PredictArgs, PredictNetwork, RnntDecoder};
 use crate::parakeet::streaming::{StreamingConfig, StreamingParakeet};
-use crate::parakeet::tdt::TdtDecoder;
+use crate::parakeet::tdt::{Durations, TdtDecoder};
 
 #[derive(Debug, Clone)]
 pub struct Greedy;
@@ -61,16 +62,58 @@ impl Default for DecodingConfig {
     }
 }
 
+/// The most tokens a transducer emits on one encoder frame when the config
+/// does not set `decoding.greedy.max_symbols`. This is NeMo's default.
+///
+/// Both greedy and beam decoding apply the limit.
+const DEFAULT_MAX_SYMBOLS: NonZeroUsize = NonZeroUsize::new(10).unwrap();
+
 #[derive(Debug, Clone, serde::Deserialize)]
 struct GreedyConfig {
-    #[serde(default)]
-    max_symbols: Option<i64>,
+    #[serde(
+        default = "default_max_symbols",
+        deserialize_with = "deserialize_max_symbols"
+    )]
+    max_symbols: NonZeroUsize,
 }
 
-fn max_symbols(greedy: Option<GreedyConfig>) -> Option<usize> {
-    greedy
-        .and_then(|g| g.max_symbols)
-        .and_then(|v| if v > 0 { Some(v as usize) } else { None })
+impl Default for GreedyConfig {
+    fn default() -> Self {
+        Self {
+            max_symbols: DEFAULT_MAX_SYMBOLS,
+        }
+    }
+}
+
+fn default_max_symbols() -> NonZeroUsize {
+    DEFAULT_MAX_SYMBOLS
+}
+
+/// Reads `max_symbols`: `null` means the default, and the value must be at
+/// least 1. NeMo rejects zero and negative values too.
+fn deserialize_max_symbols<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<NonZeroUsize, D::Error> {
+    use serde::{Deserialize, de::Error};
+    match Option::<i64>::deserialize(deserializer)? {
+        None => Ok(DEFAULT_MAX_SYMBOLS),
+        Some(v) => usize::try_from(v)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| {
+                D::Error::custom(format!(
+                    "decoding.greedy.max_symbols must be at least 1, got {v}"
+                ))
+            }),
+    }
+}
+
+/// Reads `decoding.greedy`, where `null` means the defaults.
+fn deserialize_greedy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<GreedyConfig, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<GreedyConfig>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The parts of a NeMo config every architecture shares.
@@ -83,9 +126,9 @@ struct EncoderConfig {
 #[derive(Debug, Clone, serde::Deserialize)]
 struct TdtDecodingArgs {
     model_type: String,
-    durations: Vec<usize>,
-    #[serde(default)]
-    greedy: Option<GreedyConfig>,
+    durations: Durations,
+    #[serde(default, deserialize_with = "deserialize_greedy")]
+    greedy: GreedyConfig,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -97,8 +140,8 @@ struct TdtConfig {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 struct RnntDecodingArgs {
-    #[serde(default)]
-    greedy: Option<GreedyConfig>,
+    #[serde(default, deserialize_with = "deserialize_greedy")]
+    greedy: GreedyConfig,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -116,6 +159,115 @@ struct CtcConfig {
 #[derive(Debug, Clone, serde::Deserialize)]
 struct AuxCtcConfig {
     aux_ctc: AuxCTCArgs,
+}
+
+/// A decoder config that has been parsed and checked before any weights load.
+///
+/// The decoders treat id `vocabulary.len()` as blank and split the joint
+/// output after it, so `parse` rejects any class count that disagrees with
+/// the vocabulary, and TDT duration lists that cannot make progress.
+enum DecoderSpec {
+    Tdt {
+        config: TdtConfig,
+        /// The auxiliary CTC head of a hybrid model. It is loaded only to
+        /// check that the checkpoint is complete.
+        aux_ctc: Option<ConvASRDecoderArgs>,
+    },
+    Rnnt(RnntConfig),
+    Ctc(CtcConfig),
+}
+
+impl DecoderSpec {
+    fn parse(architecture: Architecture, config: &serde_json::Value) -> Result<Self> {
+        Ok(match architecture {
+            Architecture::Tdt | Architecture::TdtCtc => {
+                let tdt: TdtConfig = parse(config)?;
+                if tdt.decoding.model_type != "tdt" {
+                    return Err(candle::Error::Msg("model type must be tdt".to_string()));
+                }
+                check_transducer(&tdt.decoder, &tdt.joint)?;
+                let durations = tdt.decoding.durations.len();
+                if tdt.joint.num_extra_outputs != durations {
+                    return Err(candle::Error::Msg(format!(
+                        "joint.num_extra_outputs is {} but decoding.durations has {durations} entries",
+                        tdt.joint.num_extra_outputs
+                    )));
+                }
+                let aux_ctc = if architecture == Architecture::TdtCtc {
+                    let aux: AuxCtcConfig = parse(config)?;
+                    aux.aux_ctc.decoder.validate("aux_ctc.decoder")?;
+                    Some(aux.aux_ctc.decoder)
+                } else {
+                    None
+                };
+                Self::Tdt {
+                    config: tdt,
+                    aux_ctc,
+                }
+            }
+            Architecture::Rnnt => {
+                let rnnt: RnntConfig = parse(config)?;
+                check_transducer(&rnnt.decoder, &rnnt.joint)?;
+                if rnnt.joint.num_extra_outputs != 0 {
+                    return Err(candle::Error::Msg(format!(
+                        "joint.num_extra_outputs must be 0 for an RNNT model, got {}",
+                        rnnt.joint.num_extra_outputs
+                    )));
+                }
+                Self::Rnnt(rnnt)
+            }
+            Architecture::Ctc => {
+                let ctc: CtcConfig = parse(config)?;
+                ctc.decoder.validate("decoder")?;
+                Self::Ctc(ctc)
+            }
+        })
+    }
+
+    fn load(self, vb: &VarBuilder, time_ratio: f64) -> Result<Box<dyn Decoder>> {
+        Ok(match self {
+            Self::Tdt { config, aux_ctc } => {
+                let transducer = load_transducer(&config.decoder, &config.joint, vb)?;
+                if let Some(aux_ctc) = aux_ctc {
+                    ConvASRDecoder::load(&aux_ctc, vb.pp("aux_ctc").pp("decoder"))?;
+                }
+                Box::new(TdtDecoder {
+                    transducer,
+                    vocabulary: config.joint.vocabulary,
+                    durations: config.decoding.durations,
+                    max_symbols: config.decoding.greedy.max_symbols,
+                    time_ratio,
+                })
+            }
+            Self::Rnnt(config) => Box::new(RnntDecoder {
+                transducer: load_transducer(&config.decoder, &config.joint, vb)?,
+                vocabulary: config.joint.vocabulary,
+                max_symbols: config.decoding.greedy.max_symbols,
+                time_ratio,
+            }),
+            Self::Ctc(config) => Box::new(CtcDecoder {
+                head: ConvASRDecoder::load(&config.decoder, vb.pp("decoder"))?,
+                vocabulary: config.decoder.vocabulary,
+                time_ratio,
+            }),
+        })
+    }
+}
+
+/// Checks that the prediction and joint networks agree with the vocabulary.
+fn check_transducer(predictor: &PredictArgs, joint: &JointArgs) -> Result<()> {
+    let vocabulary = joint.vocabulary.len();
+    for (key, count) in [
+        ("joint.num_classes", joint.num_classes),
+        ("decoder.vocab_size", predictor.vocab_size),
+    ] {
+        if count != vocabulary {
+            return Err(candle::Error::Msg(format!(
+                "{key} is {count} but joint.vocabulary has {vocabulary} entries"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The decoder architecture of a loaded model.
@@ -313,50 +465,13 @@ pub fn from_config_value(config: serde_json::Value, vb: VarBuilder) -> Result<Pa
         preprocessor,
         encoder: encoder_args,
     } = parse(&config)?;
+    let decoder = DecoderSpec::parse(architecture, &config)?;
+
     let tr = time_ratio(&preprocessor, &encoder_args);
     let subsampling_factor = encoder_args.subsampling_factor.get();
     let device = vb.device().clone();
     let encoder = Conformer::load(encoder_args, vb.pp("encoder"))?;
-
-    let decoder: Box<dyn Decoder> = match architecture {
-        Architecture::Tdt | Architecture::TdtCtc => {
-            let tdt: TdtConfig = parse(&config)?;
-            if tdt.decoding.model_type != "tdt" {
-                return Err(candle::Error::Msg("model type must be tdt".to_string()));
-            }
-            let decoder = Box::new(TdtDecoder {
-                transducer: load_transducer(&tdt.decoder, &tdt.joint, &vb)?,
-                vocabulary: tdt.joint.vocabulary,
-                durations: tdt.decoding.durations,
-                max_symbols: max_symbols(tdt.decoding.greedy),
-                time_ratio: tr,
-            });
-            if architecture == Architecture::TdtCtc {
-                // Decoding uses only the TDT head. Loading the auxiliary CTC
-                // head still checks that the checkpoint is complete.
-                let aux: AuxCtcConfig = parse(&config)?;
-                ConvASRDecoder::load(&aux.aux_ctc.decoder, vb.pp("aux_ctc").pp("decoder"))?;
-            }
-            decoder
-        }
-        Architecture::Rnnt => {
-            let rnnt: RnntConfig = parse(&config)?;
-            Box::new(RnntDecoder {
-                transducer: load_transducer(&rnnt.decoder, &rnnt.joint, &vb)?,
-                vocabulary: rnnt.joint.vocabulary,
-                max_symbols: max_symbols(rnnt.decoding.greedy),
-                time_ratio: tr,
-            })
-        }
-        Architecture::Ctc => {
-            let ctc: CtcConfig = parse(&config)?;
-            Box::new(CtcDecoder {
-                head: ConvASRDecoder::load(&ctc.decoder, vb.pp("decoder"))?,
-                vocabulary: ctc.decoder.vocabulary,
-                time_ratio: tr,
-            })
-        }
-    };
+    let decoder = decoder.load(&vb, tr)?;
 
     Ok(ParakeetModel {
         architecture,
@@ -440,5 +555,247 @@ mod tests {
         let vb = VarBuilder::zeros(candle::DType::F32, &Device::Cpu);
         let err = from_config_value(serde_json::json!({ "target": "x" }), vb).unwrap_err();
         assert!(err.to_string().contains("unsupported parakeet config"));
+    }
+
+    const ARCHITECTURES: [Architecture; 4] = [
+        Architecture::Tdt,
+        Architecture::TdtCtc,
+        Architecture::Rnnt,
+        Architecture::Ctc,
+    ];
+
+    /// A consistent config with a two-entry vocabulary.
+    fn config(architecture: Architecture) -> serde_json::Value {
+        use serde_json::json;
+
+        let vocabulary = json!(["a", "b"]);
+        let transducer = |num_extra_outputs: usize| {
+            json!({
+                "decoder": {
+                    "blank_as_pad": true,
+                    "vocab_size": 2,
+                    "prednet": { "pred_hidden": 4, "pred_rnn_layers": 1 },
+                },
+                "joint": {
+                    "num_classes": 2,
+                    "vocabulary": vocabulary,
+                    "num_extra_outputs": num_extra_outputs,
+                    "jointnet": {
+                        "joint_hidden": 4,
+                        "activation": "relu",
+                        "encoder_hidden": 8,
+                        "pred_hidden": 4,
+                    },
+                },
+            })
+        };
+        let ctc_head = json!({ "feat_in": 8, "num_classes": 2, "vocabulary": vocabulary });
+        let decoder = match architecture {
+            Architecture::Tdt | Architecture::TdtCtc => {
+                let mut config = transducer(3);
+                config["model_defaults"] = json!({ "tdt_durations": [0, 1, 2] });
+                config["decoding"] = json!({
+                    "model_type": "tdt",
+                    "durations": [0, 1, 2],
+                    "greedy": { "max_symbols": 10 },
+                });
+                if architecture == Architecture::TdtCtc {
+                    config["target"] = json!(
+                        "nemo.collections.asr.models.hybrid_rnnt_ctc_bpe_models.EncDecHybridRNNTCTCBPEModel"
+                    );
+                    config["aux_ctc"] = json!({ "decoder": ctc_head });
+                } else {
+                    config["target"] =
+                        json!("nemo.collections.asr.models.rnnt_bpe_models.EncDecRNNTBPEModel");
+                }
+                config
+            }
+            Architecture::Rnnt => {
+                let mut config = transducer(0);
+                config["target"] =
+                    json!("nemo.collections.asr.models.rnnt_bpe_models.EncDecRNNTBPEModel");
+                config["decoding"] = json!({ "greedy": { "max_symbols": 10 } });
+                config
+            }
+            Architecture::Ctc => json!({
+                "target": "nemo.collections.asr.models.ctc_bpe_models.EncDecCTCModelBPE",
+                "decoder": ctc_head,
+            }),
+        };
+        let mut config = json!({
+            "preprocessor": {
+                "sample_rate": 16000,
+                "normalize": "per_feature",
+                "window_size": 0.025,
+                "window_stride": 0.01,
+                "window": "hann",
+                "features": 80,
+                "n_fft": 512,
+                "dither": 0.0,
+            },
+            "encoder": {
+                "feat_in": 80,
+                "n_layers": 1,
+                "d_model": 8,
+                "n_heads": 2,
+                "ff_expansion_factor": 4,
+                "subsampling_factor": 8,
+                "self_attention_model": "rel_pos",
+                "subsampling": "dw_striding",
+                "conv_kernel_size": 9,
+                "subsampling_conv_channels": 8,
+                "pos_emb_max_len": 5000,
+            },
+        });
+        for (key, value) in decoder.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        config
+    }
+
+    /// Loads `config` with no weights, so loading fails on the first tensor
+    /// unless the config is rejected first.
+    fn load_error(config: serde_json::Value) -> String {
+        let vb = VarBuilder::from_tensors(
+            std::collections::HashMap::new(),
+            candle::DType::F32,
+            &Device::Cpu,
+        );
+        from_config_value(config, vb).unwrap_err().to_string()
+    }
+
+    fn assert_rejected(config: serde_json::Value, message: &str) {
+        let err = load_error(config);
+        assert!(err.contains(message), "expected {message:?}, got {err:?}");
+    }
+
+    #[test]
+    fn consistent_configs_reach_weight_loading() {
+        for architecture in ARCHITECTURES {
+            let err = load_error(config(architecture));
+            assert!(
+                err.contains("cannot find tensor"),
+                "{architecture:?}: expected a missing weight, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_symbols_defaults_to_nemo_value() {
+        let parse = |greedy: serde_json::Value| {
+            serde_json::from_value::<GreedyConfig>(greedy).map(|g| g.max_symbols.get())
+        };
+        assert_eq!(parse(serde_json::json!({})).unwrap(), 10);
+        assert_eq!(
+            parse(serde_json::json!({ "max_symbols": null })).unwrap(),
+            10
+        );
+        assert_eq!(parse(serde_json::json!({ "max_symbols": 3 })).unwrap(), 3);
+        assert_eq!(GreedyConfig::default().max_symbols.get(), 10);
+
+        for decoding in [serde_json::json!({}), serde_json::json!({ "greedy": null })] {
+            let mut rnnt = config(Architecture::Rnnt);
+            rnnt["decoding"] = decoding;
+            let err = load_error(rnnt);
+            assert!(err.contains("cannot find tensor"), "{err}");
+        }
+    }
+
+    #[test]
+    fn max_symbols_below_one_is_rejected() {
+        for value in [0, -1] {
+            for architecture in [Architecture::Tdt, Architecture::Rnnt] {
+                let mut config = config(architecture);
+                config["decoding"]["greedy"]["max_symbols"] = value.into();
+                assert_rejected(
+                    config,
+                    &format!("decoding.greedy.max_symbols must be at least 1, got {value}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_durations_are_rejected() {
+        let mut config = config(Architecture::Tdt);
+        config["decoding"]["durations"] = serde_json::json!([]);
+        assert_rejected(config, "decoding.durations must not be empty");
+    }
+
+    #[test]
+    fn durations_without_a_non_zero_value_are_rejected() {
+        let mut config = config(Architecture::Tdt);
+        config["decoding"]["durations"] = serde_json::json!([0, 0, 0]);
+        assert_rejected(
+            config,
+            "decoding.durations must contain a non-zero duration",
+        );
+    }
+
+    #[test]
+    fn duration_count_must_match_joint_extra_outputs() {
+        let mut config = config(Architecture::TdtCtc);
+        config["decoding"]["durations"] = serde_json::json!([0, 1]);
+        assert_rejected(
+            config,
+            "joint.num_extra_outputs is 3 but decoding.durations has 2 entries",
+        );
+    }
+
+    #[test]
+    fn rnnt_joint_must_have_no_extra_outputs() {
+        let mut config = config(Architecture::Rnnt);
+        config["joint"]["num_extra_outputs"] = 1.into();
+        assert_rejected(
+            config,
+            "joint.num_extra_outputs must be 0 for an RNNT model, got 1",
+        );
+    }
+
+    #[test]
+    fn transducer_class_counts_must_match_vocabulary() {
+        for architecture in [Architecture::Tdt, Architecture::Rnnt] {
+            let mut config = config(architecture);
+            config["joint"]["num_classes"] = 3.into();
+            assert_rejected(
+                config,
+                "joint.num_classes is 3 but joint.vocabulary has 2 entries",
+            );
+
+            let mut config = self::config(architecture);
+            config["decoder"]["vocab_size"] = 3.into();
+            assert_rejected(
+                config,
+                "decoder.vocab_size is 3 but joint.vocabulary has 2 entries",
+            );
+        }
+    }
+
+    #[test]
+    fn ctc_class_count_must_match_vocabulary() {
+        // Before validation, num_classes 3 made id 2 the blank, so the real
+        // blank (id 3) decoded as empty text.
+        let mut ctc = config(Architecture::Ctc);
+        ctc["decoder"]["num_classes"] = 3.into();
+        assert_rejected(
+            ctc,
+            "decoder.num_classes is 3 but decoder.vocabulary has 2 entries",
+        );
+
+        let mut hybrid = config(Architecture::TdtCtc);
+        hybrid["aux_ctc"]["decoder"]["num_classes"] = 3.into();
+        assert_rejected(
+            hybrid,
+            "aux_ctc.decoder.num_classes is 3 but aux_ctc.decoder.vocabulary has 2 entries",
+        );
+    }
+
+    #[test]
+    fn ctc_num_classes_below_one_means_vocabulary_size() {
+        for value in [0, -1] {
+            let mut ctc = config(Architecture::Ctc);
+            ctc["decoder"]["num_classes"] = value.into();
+            assert!(load_error(ctc).contains("cannot find tensor"));
+        }
     }
 }

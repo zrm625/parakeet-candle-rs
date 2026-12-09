@@ -148,6 +148,34 @@ pub(crate) fn confidence_from_span(probs: &Tensor, vocab_size: usize) -> Result<
     Ok(1.0 - (avg_entropy / max_entropy))
 }
 
+/// Runs `f` on another thread and returns its result, or panics if it takes
+/// more than ten seconds. Tests of decoder progress use it so that a decoder
+/// that never terminates fails instead of hanging the test run.
+#[cfg(test)]
+pub(crate) fn finishes<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(value) => value,
+        Err(RecvTimeoutError::Timeout) => panic!("decoding did not finish within 10 s"),
+        Err(RecvTimeoutError::Disconnected) => match handle.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the thread sends before it exits"),
+        },
+    }
+}
+
+/// Zero encoder features of shape `(1, frames, 2)`, for decoders built with
+/// `rnnt::constant_transducer`.
+#[cfg(test)]
+pub(crate) fn test_features(frames: usize) -> Tensor {
+    Tensor::zeros((1, frames, 2), candle::DType::F32, &candle::Device::Cpu).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

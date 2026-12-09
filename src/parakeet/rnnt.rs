@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use candle::{D, DType, IndexOp, Result, Tensor};
 use candle_nn::{Embedding, Linear, Module, VarBuilder};
 
@@ -400,7 +402,8 @@ impl JointNetwork {
 pub(crate) struct RnntDecoder {
     pub(crate) transducer: Transducer,
     pub(crate) vocabulary: Vec<String>,
-    pub(crate) max_symbols: Option<usize>,
+    /// The most tokens one frame may emit before decoding moves on.
+    pub(crate) max_symbols: NonZeroUsize,
     pub(crate) time_ratio: f64,
 }
 
@@ -435,7 +438,7 @@ impl Decoder for RnntDecoder {
             if pred_token != self.vocabulary.len() {
                 hypothesis.push(AlignedToken::new(
                     pred_token,
-                    tokenizer::decode(&[pred_token], &self.vocabulary),
+                    tokenizer::token_text(pred_token, &self.vocabulary)?,
                     step as f64 * tr,
                     1.0 * tr,
                     confidence,
@@ -443,9 +446,7 @@ impl Decoder for RnntDecoder {
                 state = out.emit(pred_token);
 
                 new_symbols += 1;
-                if let Some(max_symbols) = self.max_symbols
-                    && new_symbols >= max_symbols
-                {
+                if new_symbols >= self.max_symbols.get() {
                     step += 1;
                     new_symbols = 0;
                 }
@@ -459,9 +460,54 @@ impl Decoder for RnntDecoder {
     }
 }
 
+/// A transducer whose joint network outputs `joint_out` at every step,
+/// whatever the encoder frame and decoder state. Encoder features must have
+/// width 2.
+#[cfg(test)]
+pub(crate) fn constant_transducer(joint_out: &[f32]) -> Transducer {
+    frame_transducer(joint_out, &vec![0.0; joint_out.len()])
+}
+
+/// A transducer whose joint network outputs `joint_out + tanh(x) * shift`,
+/// where `x` is the first feature of the encoder frame, whatever the decoder
+/// state. Encoder features must have width 2.
+#[cfg(test)]
+pub(crate) fn frame_transducer(joint_out: &[f32], shift: &[f32]) -> Transducer {
+    use candle::Device;
+
+    let device = Device::Cpu;
+    let zeros = VarBuilder::zeros(DType::F32, &device);
+    let args = PredictArgs {
+        blank_as_pad: true,
+        vocab_size: joint_out.len(),
+        prednet: PredictNetworkArgs {
+            pred_hidden: 2,
+            pred_rnn_layers: 1,
+            rnn_hidden_size: None,
+        },
+    };
+    let matrix = |data: Vec<f32>, rows: usize| Tensor::from_vec(data, (rows, 2), &device).unwrap();
+    // The joint's hidden layer is tanh of the frame; `out` scales its first
+    // unit by `shift`.
+    let out_weight = shift.iter().flat_map(|&s| [s, 0.0]).collect();
+    Transducer {
+        predictor: PredictNetwork::load(&args, zeros).unwrap(),
+        joint: JointNetwork {
+            pred: Linear::new(matrix(vec![0.0; 4], 2), None),
+            enc: Linear::new(matrix(vec![1.0, 0.0, 0.0, 1.0], 2), None),
+            activation: JointActivation::Tanh,
+            out: Linear::new(
+                matrix(out_weight, joint_out.len()),
+                Some(Tensor::new(joint_out, &device).unwrap()),
+            ),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parakeet::decoder::{finishes, test_features};
 
     fn jointnet(activation: &str) -> serde_json::Result<JointNetworkArgs> {
         serde_json::from_value(serde_json::json!({
@@ -487,5 +533,49 @@ mod tests {
     fn joint_activation_rejects_unknown_names() {
         let err = jointnet("rleu").unwrap_err().to_string();
         assert!(err.contains("unknown variant"), "{err}");
+    }
+
+    fn vocabulary(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("t{i}")).collect()
+    }
+
+    #[test]
+    fn greedy_emits_at_most_max_symbols_per_frame() {
+        // Token 0 always beats blank (id 2), so only `max_symbols` moves on.
+        let decoder = RnntDecoder {
+            transducer: constant_transducer(&[1.0, 0.0, 0.0]),
+            vocabulary: vocabulary(2),
+            max_symbols: NonZeroUsize::new(3).unwrap(),
+            time_ratio: 0.08,
+        };
+        let (tokens, _) = finishes(move || {
+            decoder.decode(
+                &test_features(4),
+                &DecoderState::default(),
+                &DecodingConfig::default(),
+            )
+        })
+        .unwrap();
+        assert_eq!(tokens.len(), 4 * 3);
+        assert!(tokens.iter().all(|t| t.id == 0));
+    }
+
+    #[test]
+    fn greedy_blank_advances_one_frame() {
+        let decoder = RnntDecoder {
+            transducer: constant_transducer(&[0.0, 0.0, 1.0]),
+            vocabulary: vocabulary(2),
+            max_symbols: NonZeroUsize::new(3).unwrap(),
+            time_ratio: 0.08,
+        };
+        let (tokens, _) = finishes(move || {
+            decoder.decode(
+                &test_features(4),
+                &DecoderState::default(),
+                &DecodingConfig::default(),
+            )
+        })
+        .unwrap();
+        assert!(tokens.is_empty());
     }
 }
