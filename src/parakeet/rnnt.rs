@@ -49,152 +49,67 @@ pub(crate) struct JointArgs {
     pub(crate) num_extra_outputs: usize,
 }
 
+/// One LSTM layer. `bias` is the sum of the input and hidden biases, which
+/// is all the gate computation needs.
 #[derive(Debug, Clone)]
 struct LstmLayer {
     w_ih: Tensor,
     w_hh: Tensor,
-    b_ih: Tensor,
-    b_hh: Tensor,
+    bias: Tensor,
 }
 
 impl LstmLayer {
+    /// Loads layer `layer_idx` from one of two weight layouts, chosen by
+    /// whether `lstm.{layer_idx}.Wx` exists:
+    ///
+    /// - MLX: `lstm.{i}.Wx`, `lstm.{i}.Wh` and one combined `lstm.{i}.bias`.
+    /// - PyTorch: `weight_ih`, `weight_hh`, `bias_ih` and `bias_hh`, each
+    ///   under `layer_{i}.{name}`, `layer_{i}.{name}_l{i}`, `{name}_l{i}` or
+    ///   `{name}`.
+    ///
+    /// Every tensor of the chosen layout is required. A missing one is an
+    /// error that names the paths tried.
     fn load(
         input_size: usize,
         hidden_size: usize,
         layer_idx: usize,
         vb: VarBuilder,
     ) -> Result<Self> {
-        fn try_get_weight(
-            vb: &VarBuilder,
-            name: &str,
-            out_dim: usize,
-            in_dim: usize,
-        ) -> Option<Tensor> {
-            if let Ok(w) = vb.get((out_dim, in_dim), name) {
-                return Some(w);
-            }
-            if let Ok(w) = vb.get((in_dim, out_dim), name) {
-                return w.t().ok();
-            }
-            None
-        }
-
-        fn load_weight(
-            vb_layer: &VarBuilder,
-            vb_root: &VarBuilder,
-            vb_nemo: &VarBuilder,
-            base: &str,
-            layer_idx: usize,
-            out_dim: usize,
-            in_dim: usize,
-        ) -> Result<Tensor> {
-            let layer_name = format!("{base}_l{layer_idx}");
-            let nemo_name = match base {
-                "weight_ih" => Some("Wx"),
-                "weight_hh" => Some("Wh"),
-                _ => None,
-            };
-            let candidates = [
-                (vb_layer, base),
-                (vb_layer, layer_name.as_str()),
-                (vb_root, layer_name.as_str()),
-                (vb_root, base),
-            ];
-            for (vb, name) in candidates {
-                if let Some(w) = try_get_weight(vb, name, out_dim, in_dim) {
-                    return Ok(w);
-                }
-            }
-            if let Some(name) = nemo_name
-                && let Some(w) = try_get_weight(vb_nemo, name, out_dim, in_dim)
-            {
-                return Ok(w);
-            }
-            Err(candle::Error::Msg(format!(
-                "missing lstm weight {base} (layer {layer_idx})"
-            )))
-        }
-
-        fn load_bias(
-            vb_layer: &VarBuilder,
-            vb_root: &VarBuilder,
-            vb_nemo: &VarBuilder,
-            base: &str,
-            layer_idx: usize,
-            size: usize,
-            alt: Option<&str>,
-        ) -> Result<Tensor> {
-            let layer_name = format!("{base}_l{layer_idx}");
-            let candidates = [
-                (vb_layer, base),
-                (vb_layer, layer_name.as_str()),
-                (vb_root, layer_name.as_str()),
-                (vb_root, base),
-            ];
-            for (vb, name) in candidates {
-                if let Ok(bias) = vb.get((size,), name) {
-                    return Ok(bias);
-                }
-            }
-            if let Some(name) = alt
-                && let Ok(bias) = vb_nemo.get((size,), name)
-            {
-                return Ok(bias);
-            }
-            Tensor::zeros((size,), vb_root.dtype(), vb_root.device())
+        let gates = 4 * hidden_size;
+        let vb_mlx = vb.pp("lstm").pp(layer_idx);
+        if vb_mlx.contains_tensor("Wx") {
+            let mlx = |name: &str| [(vb_mlx.clone(), name.to_string())];
+            return Ok(Self {
+                w_ih: load_weight(&mlx("Wx"), gates, input_size)?,
+                w_hh: load_weight(&mlx("Wh"), gates, hidden_size)?,
+                bias: load_bias(&mlx("bias"), gates)?,
+            });
         }
 
         let vb_layer = vb.pp(format!("layer_{layer_idx}"));
-        let vb_nemo = vb.pp("lstm").pp(format!("{layer_idx}"));
-        let w_ih = load_weight(
-            &vb_layer,
-            &vb,
-            &vb_nemo,
-            "weight_ih",
-            layer_idx,
-            4 * hidden_size,
-            input_size,
-        )?;
-        let w_hh = load_weight(
-            &vb_layer,
-            &vb,
-            &vb_nemo,
-            "weight_hh",
-            layer_idx,
-            4 * hidden_size,
-            hidden_size,
-        )?;
-        let b_ih = load_bias(
-            &vb_layer,
-            &vb,
-            &vb_nemo,
-            "bias_ih",
-            layer_idx,
-            4 * hidden_size,
-            Some("bias"),
-        )?;
-        let b_hh = load_bias(
-            &vb_layer,
-            &vb,
-            &vb_nemo,
-            "bias_hh",
-            layer_idx,
-            4 * hidden_size,
-            None,
-        )?;
+        let pytorch = |base: &str| {
+            let indexed = format!("{base}_l{layer_idx}");
+            [
+                (vb_layer.clone(), base.to_string()),
+                (vb_layer.clone(), indexed.clone()),
+                (vb.clone(), indexed),
+                (vb.clone(), base.to_string()),
+            ]
+        };
+        let w_ih = load_weight(&pytorch("weight_ih"), gates, input_size)?;
+        let w_hh = load_weight(&pytorch("weight_hh"), gates, hidden_size)?;
+        let b_ih = load_bias(&pytorch("bias_ih"), gates)?;
+        let b_hh = load_bias(&pytorch("bias_hh"), gates)?;
         Ok(Self {
             w_ih,
             w_hh,
-            b_ih,
-            b_hh,
+            bias: (b_ih + b_hh)?,
         })
     }
 
     fn forward(&self, x: &Tensor, h: &Tensor, c: &Tensor) -> Result<(Tensor, Tensor)> {
-        let gates = x.matmul(&self.w_ih.t()?)?.broadcast_add(&self.b_ih)?;
-        let gates = gates
-            .broadcast_add(&h.matmul(&self.w_hh.t()?)?)?
-            .broadcast_add(&self.b_hh)?;
+        let gates = x.matmul(&self.w_ih.t()?)?.broadcast_add(&self.bias)?;
+        let gates = gates.broadcast_add(&h.matmul(&self.w_hh.t()?)?)?;
         let chunks = gates.chunk(4, D::Minus1)?;
         let i = candle_nn::ops::sigmoid(&chunks[0])?;
         let f = candle_nn::ops::sigmoid(&chunks[1])?;
@@ -204,6 +119,54 @@ impl LstmLayer {
         let h_next = (&o * c_next.tanh()?)?;
         Ok((h_next, c_next))
     }
+}
+
+/// The first of `candidates` that exists, or an error naming every path
+/// tried.
+fn find_tensor<'a, 'v>(
+    candidates: &'a [(VarBuilder<'v>, String)],
+) -> Result<(&'a VarBuilder<'v>, &'a str)> {
+    candidates
+        .iter()
+        .find(|(vb, name)| vb.contains_tensor(name))
+        .map(|(vb, name)| (vb, name.as_str()))
+        .ok_or_else(|| {
+            let tried: Vec<String> = candidates
+                .iter()
+                .map(|(vb, name)| tensor_path(vb, name))
+                .collect();
+            candle::Error::Msg(format!("missing LSTM tensor; tried {}", tried.join(", ")))
+        })
+}
+
+fn tensor_path(vb: &VarBuilder, name: &str) -> String {
+    let prefix = vb.prefix();
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+/// Loads an `(out_dim, in_dim)` weight, also accepting it stored transposed.
+fn load_weight(
+    candidates: &[(VarBuilder, String)],
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<Tensor> {
+    let (vb, name) = find_tensor(candidates)?;
+    match vb.get((out_dim, in_dim), name) {
+        Ok(w) => Ok(w),
+        Err(err) => vb
+            .get((in_dim, out_dim), name)
+            .and_then(|w| w.t())
+            .map_err(|_| err),
+    }
+}
+
+fn load_bias(candidates: &[(VarBuilder, String)], size: usize) -> Result<Tensor> {
+    let (vb, name) = find_tensor(candidates)?;
+    vb.get((size,), name)
 }
 
 #[derive(Debug, Clone)]
@@ -577,5 +540,91 @@ mod tests {
         })
         .unwrap();
         assert!(tokens.is_empty());
+    }
+
+    /// Loads a one-layer LSTM (input 2, hidden 1) under `dec_rnn` from the
+    /// named tensors.
+    fn load_lstm(tensors: &[(&str, &[f32])]) -> Result<Lstm> {
+        use candle::Device;
+        use std::collections::HashMap;
+
+        let device = Device::Cpu;
+        let tensors: HashMap<String, Tensor> = tensors
+            .iter()
+            .map(|(name, data)| {
+                let shape: &[usize] = if name.contains("bias") {
+                    &[4]
+                } else if name.contains("ih") || name.ends_with("Wx") {
+                    &[4, 2]
+                } else {
+                    &[4, 1]
+                };
+                let t = Tensor::from_slice(data, shape, &device).unwrap();
+                (format!("dec_rnn.{name}"), t)
+            })
+            .collect();
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        Lstm::load(2, 1, 1, true, vb.pp("dec_rnn"))
+    }
+
+    const W_IH: &[f32] = &[0.0; 8];
+    const W_HH: &[f32] = &[0.0; 4];
+    const B_IH: &[f32] = &[1.0, 2.0, 3.0, 4.0];
+    const B_HH: &[f32] = &[10.0, 20.0, 30.0, 40.0];
+
+    fn bias(lstm: &Lstm) -> Vec<f32> {
+        lstm.layers[0].bias.to_vec1().unwrap()
+    }
+
+    #[test]
+    fn lstm_mlx_layout_uses_combined_bias() {
+        let lstm = load_lstm(&[
+            ("lstm.0.Wx", W_IH),
+            ("lstm.0.Wh", W_HH),
+            ("lstm.0.bias", B_IH),
+        ])
+        .unwrap();
+        assert_eq!(bias(&lstm), B_IH);
+    }
+
+    #[test]
+    fn lstm_mlx_layout_requires_bias() {
+        let err = load_lstm(&[("lstm.0.Wx", W_IH), ("lstm.0.Wh", W_HH)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing LSTM tensor"), "{err}");
+        assert!(err.contains("dec_rnn.lstm.0.bias"), "{err}");
+    }
+
+    #[test]
+    fn lstm_pytorch_layout_sums_both_biases() {
+        let lstm = load_lstm(&[
+            ("weight_ih_l0", W_IH),
+            ("weight_hh_l0", W_HH),
+            ("bias_ih_l0", B_IH),
+            ("bias_hh_l0", B_HH),
+        ])
+        .unwrap();
+        assert_eq!(bias(&lstm), [11.0, 22.0, 33.0, 44.0]);
+    }
+
+    #[test]
+    fn lstm_pytorch_layout_requires_each_bias() {
+        for (present, missing) in [("bias_hh_l0", "bias_ih"), ("bias_ih_l0", "bias_hh")] {
+            let err = load_lstm(&[
+                ("weight_ih_l0", W_IH),
+                ("weight_hh_l0", W_HH),
+                (present, B_IH),
+            ])
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "missing LSTM tensor; tried dec_rnn.layer_0.{missing}, \
+                     dec_rnn.layer_0.{missing}_l0, dec_rnn.{missing}_l0, dec_rnn.{missing}"
+                )
+            );
+        }
     }
 }
