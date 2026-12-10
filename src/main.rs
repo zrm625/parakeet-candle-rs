@@ -374,22 +374,45 @@ macro_rules! debug_log {
     };
 }
 
-/// Prints `--stream` text as tokens become stable, then a newline if any
-/// token was merged.
-fn print_progressive(
-    progress: &ChunkProgress<'_>,
-    out: &mut impl std::io::Write,
-) -> std::io::Result<()> {
-    for token in progress.new_tokens {
-        write!(out, "{}", token.text())?;
+/// Prints `--stream` text as tokens become stable, all on one line.
+struct ProgressiveText<W> {
+    out: W,
+    /// Text was printed and the line is not ended yet.
+    mid_line: bool,
+}
+
+impl<W: std::io::Write> ProgressiveText<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            mid_line: false,
+        }
     }
-    if !progress.new_tokens.is_empty() {
-        out.flush()?;
+
+    /// Prints the new tokens, and ends the line on the last call.
+    fn print(&mut self, progress: &ChunkProgress<'_>) -> std::io::Result<()> {
+        for token in progress.new_tokens {
+            write!(self.out, "{}", token.text())?;
+        }
+        if !progress.new_tokens.is_empty() {
+            self.mid_line = true;
+            self.out.flush()?;
+        }
+        if progress.done {
+            self.end_line()?;
+        }
+        Ok(())
     }
-    if progress.done && progress.total_tokens > 0 {
-        writeln!(out)?;
+
+    /// Ends the line if text was printed on it. Call it when transcription
+    /// fails, so that later output starts on its own line.
+    fn end_line(&mut self) -> std::io::Result<()> {
+        if self.mid_line {
+            writeln!(self.out)?;
+            self.mid_line = false;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -494,15 +517,14 @@ fn main() -> Result<()> {
             }
             let progressive = matches!(args.format, OutputFormat::Text) && !args.timestamps;
             let transcribe = || {
-                let mut stdout = std::io::stdout();
-                model.transcribe_file_streaming(
+                let mut text = ProgressiveText::new(std::io::stdout());
+                let result = model.transcribe_file_streaming(
                     &args.input,
                     &decoding_config,
                     chunking,
                     |progress| {
                         if progressive {
-                            print_progressive(&progress, &mut stdout)
-                                .map_err(candle::Error::wrap)?;
+                            text.print(&progress).map_err(candle::Error::wrap)?;
                         }
                         if args.debug && !progress.done {
                             debug_log!(
@@ -514,7 +536,12 @@ fn main() -> Result<()> {
                         }
                         Ok(())
                     },
-                )
+                );
+                if result.is_err() {
+                    // Best effort: the transcription error is the one to report.
+                    _ = text.end_line();
+                }
+                result
             };
             // Debug lines would land in the middle of the transcript line.
             if progressive {
@@ -620,19 +647,33 @@ mod tests {
     fn progressive_output_prints_tokens_then_one_newline() {
         let token = |id, text: &str| AlignedToken::new(id, text.to_string(), 0.0, 0.1, 1.0);
         let tokens = [token(1, " hi"), token(2, " there")];
-        let mut out = Vec::new();
-        print_progressive(&progress(&tokens, 2, false), &mut out).unwrap();
+        let mut text = ProgressiveText::new(Vec::new());
+        text.print(&progress(&tokens, 2, false)).unwrap();
         // Every token was printed before the end of input.
-        print_progressive(&progress(&[], 2, true), &mut out).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), " hi there\n");
+        text.print(&progress(&[], 2, true)).unwrap();
+        assert_eq!(String::from_utf8(text.out).unwrap(), " hi there\n");
     }
 
     #[test]
     fn progressive_output_is_empty_without_tokens() {
-        let mut out = Vec::new();
-        print_progressive(&progress(&[], 0, false), &mut out).unwrap();
-        print_progressive(&progress(&[], 0, true), &mut out).unwrap();
-        assert!(out.is_empty());
+        let mut text = ProgressiveText::new(Vec::new());
+        text.print(&progress(&[], 0, false)).unwrap();
+        text.print(&progress(&[], 0, true)).unwrap();
+        text.end_line().unwrap();
+        assert!(text.out.is_empty());
+    }
+
+    #[test]
+    fn progressive_output_ends_a_line_cut_short() {
+        // When transcription fails mid-stream, the held debug lines used to
+        // continue the unfinished transcript line.
+        let token = AlignedToken::new(1, " hi".to_string(), 0.0, 0.1, 1.0);
+        let tokens = [token];
+        let mut text = ProgressiveText::new(Vec::new());
+        text.print(&progress(&tokens, 1, false)).unwrap();
+        text.end_line().unwrap();
+        text.end_line().unwrap();
+        assert_eq!(String::from_utf8(text.out).unwrap(), " hi\n");
     }
 
     #[test]
@@ -648,7 +689,11 @@ mod tests {
         }
         let token = AlignedToken::new(1, " hi".to_string(), 0.0, 0.1, 1.0);
         let tokens = [token];
-        assert!(print_progressive(&progress(&tokens, 1, false), &mut Full).is_err());
+        assert!(
+            ProgressiveText::new(Full)
+                .print(&progress(&tokens, 1, false))
+                .is_err()
+        );
     }
 
     #[test]
