@@ -7,10 +7,12 @@ use rubato::{
     SincInterpolationType, WindowFunction,
 };
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
+use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::{Duration, TimeBase, Timestamp};
 
 /// The spectrogram window applied to each frame, as NeMo names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -178,13 +180,80 @@ impl PreprocessArgs {
 
 /// Decodes a whole audio file into mono `f32` samples at `sampling_rate`
 /// Hz, as [`AudioReader`] does. A file with no audio gives an empty `Vec`.
+///
+/// A packet that the codec can't decode is an error. To replace such
+/// packets with silence instead, open an [`AudioReader`] with
+/// [`UndecodablePackets::ReplaceWithSilence`] and call
+/// [`read_to_end`](AudioReader::read_to_end).
 pub fn load_audio(path: &std::path::Path, sampling_rate: usize) -> Result<Vec<f32>> {
-    let mut reader = AudioReader::open(path, sampling_rate)?;
-    let mut audio = Vec::new();
-    while !reader.is_finished() {
-        audio.extend(reader.read_chunk(16_384)?);
-    }
-    Ok(audio)
+    AudioReader::open(path, sampling_rate, UndecodablePackets::Fail)?.read_to_end()
+}
+
+/// What [`AudioReader`] does with a packet that the codec can't decode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UndecodablePackets {
+    /// Return an error. Skipping the packet would drop its audio and shift
+    /// every later timestamp.
+    #[default]
+    Fail,
+    /// Replace the packet with silence as long as the packet, so that later
+    /// timestamps stay aligned, and count it; see
+    /// [`AudioReader::replaced_packets`]. A packet is still an error if the
+    /// container doesn't give its duration, or if reading it fails for a
+    /// reason other than malformed data, such as an I/O error.
+    ReplaceWithSilence,
+}
+
+/// The longest packet, in seconds, that [`AudioReader`] replaces with
+/// silence. Real packets are far shorter, so a longer duration is itself
+/// damage, and allocating it could exhaust memory.
+const MAX_REPLACED_PACKET_SECS: usize = 10;
+
+/// The number of frames at `sample_rate` of silence for a packet that
+/// failed to decode, which starts at `pts` and lasts `dur` ticks of
+/// `time_base`.
+///
+/// The silence ends where the next packet starts, at `next_pts`, when that
+/// is within one tick of `pts + dur` or `dur` is unknown (zero), and after
+/// `dur` otherwise. Containers can round each duration down to whole ticks
+/// (Matroska does), while timestamps are each rounded once, so ending at the
+/// next timestamp keeps a run of replaced packets as long as the audio it
+/// stands for. Both ends are rounded to the
+/// nearest frame. `None` if the length is unknown (no later `next_pts` and a
+/// zero `dur`) or longer than [`MAX_REPLACED_PACKET_SECS`].
+fn silence_frames(
+    pts: Timestamp,
+    dur: Duration,
+    next_pts: Option<Timestamp>,
+    time_base: TimeBase,
+    sample_rate: usize,
+) -> Option<usize> {
+    let start = i128::from(pts.get());
+    let declared = (dur.get() > 0).then(|| start + i128::from(dur.get()));
+    let end = match (next_pts.map(|next| i128::from(next.get())), declared) {
+        // Within a tick of the declared end, the next timestamp is the more
+        // precise end. Further away, the timestamps jump, and decoded audio
+        // doesn't follow such jumps either.
+        (Some(next), Some(declared)) if next > start && (next - declared).abs() <= 1 => next,
+        (_, Some(declared)) => declared,
+        (Some(next), None) if next > start => next,
+        (_, None) => return None,
+    };
+    let numer = i128::from(time_base.numer.get()) * i128::try_from(sample_rate).ok()?;
+    let denom = i128::from(time_base.denom.get());
+    let to_frame = |ticks: i128| (2 * ticks * numer + denom).div_euclid(2 * denom);
+    let frames = to_frame(end) - to_frame(start);
+    let max = i128::try_from(MAX_REPLACED_PACKET_SECS * sample_rate).ok()?;
+    usize::try_from(frames).ok().filter(|_| frames <= max)
+}
+
+/// A packet that failed to decode, waiting for the next packet's start time
+/// to end its silence; see [`silence_frames`].
+struct UndecodedPacket {
+    pts: Timestamp,
+    dur: Duration,
+    time_base: TimeBase,
+    error: SymphoniaError,
 }
 
 const RESAMPLE_CHUNK_SIZE: usize = 1024;
@@ -371,15 +440,24 @@ impl StreamResampler {
 /// averaging them, and resamples to the target rate, so its output is what
 /// [`get_logmel`] and [`StreamingParakeet::add_audio`] expect.
 ///
-/// A packet that the codec can't decode is an error, not skipped: skipping
-/// it would drop its audio and shift every later timestamp.
+/// A packet that the codec can't decode is handled as the
+/// [`UndecodablePackets`] given to [`open`](Self::open) says: by default it
+/// is an error, not skipped, because skipping it would drop its audio and
+/// shift every later timestamp.
 ///
 /// [`StreamingParakeet::add_audio`]: crate::parakeet::StreamingParakeet::add_audio
 pub struct AudioReader {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
+    /// The track's time base, which packet durations are counted in.
+    time_base: Option<TimeBase>,
+    source_sr: usize,
     target_sr: usize,
+    undecodable: UndecodablePackets,
+    /// The last packet that failed to decode, until its silence is added.
+    undecoded: Option<UndecodedPacket>,
+    replaced_packets: usize,
     resampler: Option<StreamResampler>,
     mono_buffer: Vec<f32>,
     output_buffer: Vec<f32>,
@@ -389,8 +467,13 @@ pub struct AudioReader {
 }
 
 impl AudioReader {
-    /// Opens `path` to read its first audio track at `target_sr` Hz.
-    pub fn open(path: &std::path::Path, target_sr: usize) -> Result<Self> {
+    /// Opens `path` to read its first audio track at `target_sr` Hz,
+    /// handling packets that fail to decode as `undecodable` says.
+    pub fn open(
+        path: &std::path::Path,
+        target_sr: usize,
+        undecodable: UndecodablePackets,
+    ) -> Result<Self> {
         if !path.exists() {
             return Err(candle::Error::Msg(format!(
                 "audio file not found: {}",
@@ -416,11 +499,14 @@ impl AudioReader {
             )
             .map_err(|e| candle::Error::Msg(format!("unsupported audio format: {e}")))?;
 
-        let (track_id, codec_params) = reader
+        let (track_id, time_base, codec_params) = reader
             .tracks()
             .iter()
-            .filter_map(|track| Some((track.id, track.codec_params.as_ref()?.audio()?)))
-            .find(|(_, params)| params.codec != CODEC_ID_NULL_AUDIO)
+            .filter_map(|track| {
+                let params = track.codec_params.as_ref()?.audio()?;
+                Some((track.id, track.time_base, params))
+            })
+            .find(|(_, _, params)| params.codec != CODEC_ID_NULL_AUDIO)
             .ok_or_else(|| candle::Error::Msg("no audio track found".to_string()))?;
         let source_sr = codec_params
             .sample_rate
@@ -441,7 +527,12 @@ impl AudioReader {
             reader,
             decoder,
             track_id,
+            time_base,
+            source_sr,
             target_sr,
+            undecodable,
+            undecoded: None,
+            replaced_packets: 0,
             resampler,
             mono_buffer: Vec::new(),
             output_buffer: Vec::new(),
@@ -466,8 +557,24 @@ impl AudioReader {
         Ok(chunk)
     }
 
+    /// Reads all remaining audio. A file with no audio gives an empty `Vec`.
+    pub fn read_to_end(&mut self) -> Result<Vec<f32>> {
+        let mut audio = Vec::new();
+        while !self.is_finished() {
+            audio.extend(self.read_chunk(16_384)?);
+        }
+        Ok(audio)
+    }
+
     pub fn is_finished(&self) -> bool {
         self.finished && self.output_buffer.is_empty()
+    }
+
+    /// How many packets that failed to decode have been replaced with
+    /// silence so far. Always 0 unless the reader was opened with
+    /// [`UndecodablePackets::ReplaceWithSilence`].
+    pub fn replaced_packets(&self) -> usize {
+        self.replaced_packets
     }
 
     /// Current read position in seconds (based on samples returned so far).
@@ -479,6 +586,7 @@ impl AudioReader {
         let packet = match self.reader.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => {
+                self.add_silence(None)?;
                 self.resample_buffered(true)?;
                 self.finished = true;
                 return Ok(());
@@ -488,8 +596,26 @@ impl AudioReader {
         if packet.track_id != self.track_id {
             return Ok(());
         }
+        self.add_silence(Some(packet.pts))?;
         let decoded = match self.decoder.decode(&packet) {
             Ok(decoded) => decoded,
+            Err(e @ SymphoniaError::DecodeError(_))
+                if self.undecodable == UndecodablePackets::ReplaceWithSilence =>
+            {
+                let time_base = self.time_base.ok_or_else(|| {
+                    candle::Error::Msg(format!(
+                        "failed to decode audio packet: {e}; can't replace it with \
+                         silence because the track has no time base"
+                    ))
+                })?;
+                self.undecoded = Some(UndecodedPacket {
+                    pts: packet.pts,
+                    dur: packet.dur,
+                    time_base,
+                    error: e,
+                });
+                return Ok(());
+            }
             Err(e) => {
                 return Err(candle::Error::Msg(format!(
                     "failed to decode audio packet: {e}"
@@ -509,6 +635,36 @@ impl AudioReader {
             );
         }
 
+        Ok(())
+    }
+
+    /// Adds the silence for the packet that last failed to decode, if any,
+    /// ending it where the next packet starts at `next_pts`.
+    fn add_silence(&mut self, next_pts: Option<Timestamp>) -> Result<()> {
+        let Some(UndecodedPacket {
+            pts,
+            dur,
+            time_base,
+            error,
+        }) = self.undecoded.take()
+        else {
+            return Ok(());
+        };
+        let frames =
+            silence_frames(pts, dur, next_pts, time_base, self.source_sr).ok_or_else(|| {
+                candle::Error::Msg(format!(
+                    "failed to decode audio packet: {error}; can't replace it with \
+                     silence because its duration is unknown or implausible"
+                ))
+            })?;
+        log::warn!(
+            "replaced an undecodable audio packet at {:.3}s ({frames} frames) \
+             with silence: {error}",
+            pts.get() as f64 * f64::from(time_base.numer.get()) / f64::from(time_base.denom.get())
+        );
+        self.mono_buffer
+            .resize(self.mono_buffer.len() + frames, 0.0);
+        self.replaced_packets += 1;
         Ok(())
     }
 
@@ -1224,57 +1380,66 @@ mod tests {
         }
     }
 
-    /// Writes a mono 16 kHz IMA ADPCM WAV file of `blocks` silent 256-byte
-    /// blocks to a fresh temp path. Each block holds 505 samples. Block
-    /// `corrupt`, if any, gets an out-of-range step index, which the codec
-    /// rejects as undecodable while the container still reads it.
-    fn write_adpcm_wav(name: &str, blocks: usize, corrupt: Option<usize>) -> std::path::PathBuf {
-        const BLOCK: usize = 256;
-        const FRAMES_PER_BLOCK: u32 = 505;
-        let mut data = vec![0u8; blocks * BLOCK];
-        if let Some(i) = corrupt {
-            data[i * BLOCK + 2] = 0xff;
-        }
-        let mut fmt = Vec::new();
-        fmt.extend_from_slice(&0x11u16.to_le_bytes()); // IMA ADPCM
-        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
-        fmt.extend_from_slice(&16_000u32.to_le_bytes());
-        fmt.extend_from_slice(&(16_000 * BLOCK as u32 / FRAMES_PER_BLOCK).to_le_bytes());
-        fmt.extend_from_slice(&(BLOCK as u16).to_le_bytes());
-        fmt.extend_from_slice(&4u16.to_le_bytes()); // bits per sample
-        fmt.extend_from_slice(&2u16.to_le_bytes()); // extension size
-        fmt.extend_from_slice(&(FRAMES_PER_BLOCK as u16).to_le_bytes());
-        let fact = (blocks as u32 * FRAMES_PER_BLOCK).to_le_bytes();
-
-        let mut riff = b"WAVE".to_vec();
-        for (id, chunk) in [
-            (b"fmt ", &fmt[..]),
-            (b"fact", &fact[..]),
-            (b"data", &data[..]),
-        ] {
-            riff.extend_from_slice(id);
-            riff.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-            riff.extend_from_slice(chunk);
-        }
-        let mut bytes = b"RIFF".to_vec();
-        bytes.extend_from_slice(&(riff.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&riff);
-
-        let dir = std::env::temp_dir().join(format!("parakeet-audio-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
+    #[test]
+    fn silence_frames_converts_time_base_ticks() {
+        let tb = |numer, denom| TimeBase::try_new(numer, denom).unwrap();
+        let frames = |pts: i64, dur: u64, next: Option<i64>, time_base, sr| {
+            let next = next.map(Timestamp::new);
+            silence_frames(
+                Timestamp::new(pts),
+                Duration::from(dur),
+                next,
+                time_base,
+                sr,
+            )
+        };
+        // Ticks are frames when the time base is one over the sample rate.
+        assert_eq!(frames(0, 505, None, tb(1, 16_000), 16_000), Some(505));
+        // Millisecond ticks: 20 ms at 16 kHz.
+        assert_eq!(frames(40, 20, None, tb(1, 1_000), 16_000), Some(320));
+        // A tick of 1/3 s is 5333.3 frames at 16 kHz. Each packet's ends
+        // are rounded, so three packets in a row add up to exactly 1 s.
+        let thirds: Vec<_> = (0..3)
+            .map(|pts| frames(pts, 1, None, tb(1, 3), 16_000).unwrap())
+            .collect();
+        assert_eq!(thirds, [5_333, 5_334, 5_333]);
+        // Negative timestamps, such as encoder delay, round the same way.
+        assert_eq!(frames(-1, 1, None, tb(1, 3), 16_000), Some(5_333));
+        // With no later packet, a zero duration means the length is unknown.
+        assert_eq!(frames(0, 0, None, tb(1, 16_000), 16_000), None);
+        assert_eq!(frames(0, 0, Some(0), tb(1, 16_000), 16_000), None);
+        assert_eq!(frames(0, 0, Some(320), tb(1, 16_000), 16_000), Some(320));
+        // A jump in the timestamps after the packet is not silence.
+        assert_eq!(
+            frames(0, 320, Some(16_000), tb(1, 16_000), 16_000),
+            Some(320)
+        );
+        assert_eq!(frames(0, 320, Some(321), tb(1, 16_000), 16_000), Some(321));
+        // Up to 10 s is replaced; anything longer is implausible.
+        assert_eq!(
+            frames(0, 160_000, None, tb(1, 16_000), 16_000),
+            Some(160_000)
+        );
+        assert_eq!(frames(0, 160_001, None, tb(1, 16_000), 16_000), None);
+        assert_eq!(frames(0, 0, Some(160_001), tb(1, 16_000), 16_000), None);
+        assert_eq!(frames(0, u64::MAX, None, tb(1, 16_000), 16_000), None);
     }
 
     #[test]
-    fn undecodable_packet_is_an_error() {
-        let path = write_adpcm_wav("valid.wav", 20, None);
-        assert_eq!(load_audio(&path, 16_000).unwrap().len(), 20 * 505);
-
-        let path = write_adpcm_wav("corrupt.wav", 20, Some(10));
-        let err = load_audio(&path, 16_000).map(|a| a.len()).unwrap_err();
-        let err = err.to_string();
-        assert!(err.contains("failed to decode audio packet"), "{err}");
+    fn silence_ends_at_the_next_packet() {
+        // 1024-frame AAC packets at 48 kHz in Matroska's 1 ms ticks: the
+        // timestamps are rounded, but every duration is cut to 21 ms.
+        let tb = TimeBase::try_new(1, 1_000).unwrap();
+        let pts = |k: i64| Timestamp::new((k * 1024 * 1_000 + 24_000) / 48_000);
+        let total: usize = (0..30)
+            .map(|k| silence_frames(pts(k), Duration::from(21u64), Some(pts(k + 1)), tb, 48_000))
+            .map(Option::unwrap)
+            .sum();
+        assert_eq!(total, 30 * 1024);
+        // Without the next timestamp, the cut durations lose 16 frames each.
+        assert_eq!(
+            silence_frames(pts(0), Duration::from(21u64), None, tb, 48_000),
+            Some(1008)
+        );
     }
 }

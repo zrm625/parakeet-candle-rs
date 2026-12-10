@@ -21,7 +21,7 @@ mod tokenizer;
 pub use alignment::{AlignedResult, AlignedSentence, AlignedToken, SentenceConfig};
 // Audio input: decode and resample files, stream them in chunks, and compute
 // the log-mel features that `ParakeetModel::generate` consumes.
-pub use audio::{AudioReader, PreprocessArgs, get_logmel, load_audio};
+pub use audio::{AudioReader, PreprocessArgs, UndecodablePackets, get_logmel, load_audio};
 // Long-audio transcription in overlapping windows.
 pub use chunking::{ChunkProgress, Chunking};
 // Decoding strategy selection.

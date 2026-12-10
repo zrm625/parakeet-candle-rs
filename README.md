@@ -30,5 +30,6 @@ For GPU inference, add `--features cuda` on NVIDIA or `--features metal,accelera
 - Use `--format json --timestamps` for sentence and token timing and confidence scores. Times are in seconds.
 - Use `--format srt` for subtitles.
 - Use `--stream` to process a large file in chunks. Plain text prints progressively when timestamps are disabled.
+- Use `--skip-bad-packets` to transcribe a damaged file. Each audio packet that fails to decode becomes silence of the same length, so later timestamps stay correct. A warning on stderr gives the number of replaced packets, and JSON output includes it as `replaced_packets`. Without this option, a damaged packet stops transcription with an error.
 
 The model implementation follows [NVIDIA NeMo](https://github.com/NVIDIA/NeMo). Audio decoding uses [Symphonia](https://github.com/pdeljanov/Symphonia), and resampling uses [Rubato](https://github.com/HEnquist/rubato).

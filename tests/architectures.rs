@@ -25,7 +25,8 @@ use candle_nn::var_builder::SimpleBackend;
 use candle_nn::{Init, VarBuilder};
 use parakeet_candle_rs::parakeet::{
     AlignedResult, Architecture, Beam, Chunking, Decoding, DecodingConfig, ParakeetModel,
-    StreamingAttention, StreamingConfig, from_config_value, get_logmel, parse_config,
+    StreamingAttention, StreamingConfig, UndecodablePackets, from_config_value, get_logmel,
+    parse_config,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -412,10 +413,20 @@ fn beam_search_on_rnnt_or_ctc_is_an_error() {
         let chunking = Chunking::new(3.0, 1.0).unwrap();
         let errors = [
             model.generate(&tone_mel(&model), &beam).map(drop),
-            model.transcribe(missing, &beam, None).map(drop),
-            model.transcribe(missing, &beam, Some(chunking)).map(drop),
             model
-                .transcribe_file_streaming(missing, &beam, chunking, |_| Ok(()))
+                .transcribe(missing, &beam, None, UndecodablePackets::Fail)
+                .map(drop),
+            model
+                .transcribe(missing, &beam, Some(chunking), UndecodablePackets::Fail)
+                .map(drop),
+            model
+                .transcribe_file_streaming(
+                    missing,
+                    &beam,
+                    chunking,
+                    UndecodablePackets::Fail,
+                    |_| Ok(()),
+                )
                 .map(drop),
             model.stream(streaming, beam.clone()).map(drop),
         ];
@@ -475,7 +486,12 @@ fn transcribe_logs_features_from_its_only_encoder_pass() {
     let clip = fixture_dir().join("librivox_7s.flac");
     let logs = captured_logs(|| {
         model
-            .transcribe(&clip, &DecodingConfig::default(), None)
+            .transcribe(
+                &clip,
+                &DecodingConfig::default(),
+                None,
+                UndecodablePackets::Fail,
+            )
             .unwrap();
     });
     let count = |prefix: &str| logs.iter().filter(|m| m.starts_with(prefix)).count();
@@ -557,6 +573,7 @@ fn smoke_test(model_id: &str, architecture: Architecture) {
             &fixture_dir().join(&references.audio),
             &DecodingConfig::default(),
             None,
+            UndecodablePackets::Fail,
         )
         .unwrap();
     let expected = &reference.greedy.text;

@@ -15,7 +15,7 @@ use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
 use parakeet_candle_rs::parakeet::{
     AlignedResult, AlignedSentence, AlignedToken, Architecture, Beam, ChunkProgress, Chunking,
-    Decoding, DecodingConfig, Greedy, from_config_value, parse_config,
+    Decoding, DecodingConfig, Greedy, UndecodablePackets, from_config_value, parse_config,
 };
 
 use candle::utils::{cuda_is_available, metal_is_available};
@@ -83,6 +83,12 @@ struct Args {
     /// does not apply to --stream.
     #[arg(long, default_value_t = 30.0, value_parser = parse_positive_secs)]
     stream_chunk_secs: f64,
+
+    /// Replace audio packets that fail to decode with silence of the same
+    /// length, instead of stopping with an error, and report how many were
+    /// replaced. Timestamps after a replaced packet stay aligned.
+    #[arg(long, default_value_t = false)]
+    skip_bad_packets: bool,
 }
 
 /// The overlap for `--chunk-duration` when `--overlap-duration` is not set.
@@ -253,6 +259,8 @@ struct JsonOutput<'a> {
     device: String,
     sentences: Option<&'a [AlignedSentence]>,
     tokens: Option<Vec<AlignedToken>>,
+    /// Packets replaced with silence; always 0 without `--skip-bad-packets`.
+    replaced_packets: usize,
 }
 
 fn device(cpu: bool) -> Result<Device> {
@@ -349,6 +357,7 @@ fn print_output(args: &Args, selected_device: &Device, result: &AlignedResult) -
             device: format!("{selected_device:?}"),
             sentences: include_timestamps.then_some(result.sentences()),
             tokens: include_timestamps.then(|| result.tokens()),
+            replaced_packets: result.replaced_packets(),
         };
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -502,6 +511,11 @@ fn main() -> Result<()> {
         }
     }
 
+    let undecodable = if args.skip_bad_packets {
+        UndecodablePackets::ReplaceWithSilence
+    } else {
+        UndecodablePackets::Fail
+    };
     if args.debug {
         debug_log!(debug, "starting transcription of {}", args.input.display());
     }
@@ -522,6 +536,7 @@ fn main() -> Result<()> {
                     &args.input,
                     &decoding_config,
                     chunking,
+                    undecodable,
                     |progress| {
                         if progressive {
                             text.print(&progress).map_err(candle::Error::wrap)?;
@@ -551,10 +566,16 @@ fn main() -> Result<()> {
             }
         }
         Mode::Chunked(chunking) => {
-            model.transcribe(&args.input, &decoding_config, Some(chunking))?
+            model.transcribe(&args.input, &decoding_config, Some(chunking), undecodable)?
         }
-        Mode::Whole => model.transcribe(&args.input, &decoding_config, None)?,
+        Mode::Whole => model.transcribe(&args.input, &decoding_config, None, undecodable)?,
     };
+    if result.replaced_packets() > 0 {
+        eprintln!(
+            "Warning: replaced {} undecodable audio packet(s) with silence.",
+            result.replaced_packets()
+        );
+    }
 
     if args.debug {
         debug_log!(debug, "transcription complete");

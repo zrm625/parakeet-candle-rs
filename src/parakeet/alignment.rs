@@ -165,6 +165,7 @@ impl AlignedSentence {
 pub struct AlignedResult {
     text: String,
     sentences: Vec<AlignedSentence>,
+    replaced_packets: usize,
 }
 
 impl AlignedResult {
@@ -176,7 +177,24 @@ impl AlignedResult {
         Self {
             text: text.trim().to_string(),
             sentences,
+            replaced_packets: 0,
         }
+    }
+
+    /// Records that `count` undecodable packets of the input file were
+    /// replaced with silence.
+    pub(crate) fn with_replaced_packets(mut self, count: usize) -> Self {
+        self.replaced_packets = count;
+        self
+    }
+
+    /// How many packets of the input file failed to decode and were
+    /// replaced with silence; see
+    /// [`UndecodablePackets::ReplaceWithSilence`](crate::parakeet::UndecodablePackets::ReplaceWithSilence).
+    /// Always 0 for a result that wasn't read from a file with that option.
+    #[must_use]
+    pub fn replaced_packets(&self) -> usize {
+        self.replaced_packets
     }
 
     /// The sentences' text joined in order and trimmed.
