@@ -1,8 +1,9 @@
-//! Golden-output parity tests against parakeet-mlx.
+//! Golden-output parity tests against parakeet-mlx, fed NeMo's log-mel.
 //!
 //! Fixtures live in `tests/fixtures/reference/` and come from
 //! `tests/fixtures/generate_reference.py` (parakeet-mlx 0.7.0, MLX 0.32.4 CPU,
-//! float32). See `tests/fixtures/README.md` for how to regenerate them.
+//! float32, with the log-mel from NeMo 3.0.0's front end). See
+//! `tests/fixtures/README.md` for how to regenerate them.
 //!
 //! Tests that need the model weights are `#[ignore]`d. Run them with:
 //!
@@ -59,13 +60,13 @@ struct Reference {
     greedy_full_precision_mel: TranscriptRef,
     beam: BeamRef,
     streaming: Vec<StreamingRef>,
-    parakeet_mlx_l1_magnitude: L1MagnitudeRef,
+    parakeet_mlx_stock: StockRef,
 }
 
-/// What stock parakeet-mlx (|re| + |im| STFT magnitude) produces. Recorded
-/// for the report, not asserted.
+/// What parakeet-mlx's own front end produces. Recorded for the report, not
+/// asserted.
 #[derive(Debug, Deserialize)]
-struct L1MagnitudeRef {
+struct StockRef {
     mel_max_abs_diff: f32,
     greedy: TranscriptRef,
 }
@@ -203,13 +204,15 @@ fn clip_decodes_to_reference_samples() {
     );
 }
 
-/// Compares `get_logmel` with the reference front end (parakeet-mlx's
-/// `get_logmel` with the true STFT magnitude) on the same samples.
+/// Compares `get_logmel` with NeMo's front end on the same samples, with
+/// the shipped model's config. `tests/frontend.rs` covers other configs.
 ///
-/// The fixture mel is stored as f16. For normalised values in [4, 8) half an
-/// f16 ulp is 1.95e-3, which is the measured max_abs (mean_abs 1.3e-4). The
-/// bounds allow about 2x that for f32 STFT and log noise. A filterbank,
-/// window, or magnitude change moves max_abs to 1e-1 or more.
+/// The fixture mel is stored as f16. For normalised values in [8, 16) half an
+/// f16 ulp is 3.9e-3. The measured max_abs is 3.0e-3, the fixture's own f16
+/// rounding (mean_abs 1.4e-4); without the rounding, `tests/frontend.rs`
+/// measures differences from NeMo below 3e-5. Each NeMo difference the old
+/// front end had moves max_abs on this clip to 6e-3 or more; the smallest,
+/// the biased standard deviation, gives 6.5e-3.
 #[test]
 fn logmel_matches_reference() {
     let reference = reference();
@@ -389,8 +392,8 @@ fn beam_matches_reference() {
 /// Audio file to transcript through the Rust front end. Token ids and timing
 /// must match the reference run on its own full-precision mel.
 ///
-/// The reference mel uses the true STFT magnitude, as NeMo does. Stock
-/// parakeet-mlx uses |re| + |im|; its transcript is printed for comparison.
+/// The reference mel is NeMo's. The transcript from parakeet-mlx's own front
+/// end is printed for comparison.
 #[test]
 #[ignore = "needs model weights from the Hugging Face Hub"]
 fn transcribe_file_matches_reference() {
@@ -404,7 +407,7 @@ fn transcribe_file_matches_reference() {
             UndecodablePackets::Fail,
         )
         .unwrap();
-    let stock = &reference.parakeet_mlx_l1_magnitude;
+    let stock = &reference.parakeet_mlx_stock;
     eprintln!(
         "stock parakeet-mlx front end (mel differs by up to {:.2}): {:?}",
         stock.mel_max_abs_diff, stock.greedy.text

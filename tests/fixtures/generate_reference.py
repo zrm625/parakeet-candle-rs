@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Generate golden reference outputs for the parakeet-candle-rs parity tests.
 
-The reference implementation is parakeet-mlx, which the Rust port follows
-module by module and which reads the same `mlx-community` safetensors. MLX
-has a CPU backend on Linux (`mlx[cpu]`), so this script runs on any x86-64
-or arm64 machine.
+The reference model implementation is parakeet-mlx, which the Rust port
+follows module by module and which reads the same `mlx-community`
+safetensors. MLX has a CPU backend on Linux (`mlx[cpu]`), so this script
+runs on any x86-64 or arm64 machine.
 
-One deliberate deviation from stock parakeet-mlx: its get_logmel takes the
-STFT magnitude as |re| + |im| instead of sqrt(re^2 + im^2). NeMo, which the
-model was trained with, uses the true magnitude, and so does the Rust port.
-The script patches get_logmel to use the true magnitude everywhere (offline
-and streaming) and records how much the stock behaviour differs in
-reference.json under "parakeet_mlx_l1_magnitude".
+The log-mel front end is NeMo's, not parakeet-mlx's. The models were
+trained on NeMo features, and parakeet-mlx's front end differs from NeMo's
+in its log guard, window shape and placement, STFT padding, frame count,
+normalization and STFT magnitude. The script computes every log-mel with
+NeMo 3.0.0's own FilterbankFeatures (see nemo_features.py), including the
+ones parakeet-mlx computes internally while streaming. It records what
+stock parakeet-mlx's front end gives in reference.json under
+"parakeet_mlx_stock".
 
 Everything runs in float32. parakeet-mlx defaults to bfloat16 weights and
 audio, which would hide real differences behind bf16 rounding noise.
@@ -19,7 +21,10 @@ audio, which would hide real differences behind bf16 rounding noise.
 Usage (from the repository root, in a throwaway venv outside the repo):
 
     uv venv -p 3.12 /tmp/parakeet-ref
-    VIRTUAL_ENV=/tmp/parakeet-ref uv pip install -r tests/fixtures/requirements.txt
+    VIRTUAL_ENV=/tmp/parakeet-ref uv pip install --no-deps \
+        --index-strategy unsafe-best-match \
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+        -r tests/fixtures/requirements.txt
     /tmp/parakeet-ref/bin/python tests/fixtures/generate_reference.py
 
 Add `--architectures` to write only architectures.json, the RNNT, CTC and
@@ -36,6 +41,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 import tempfile
 from importlib.metadata import version
 from pathlib import Path
@@ -49,8 +55,11 @@ from parakeet_mlx.utils import from_config
 from parakeet_mlx.alignment import sentences_to_result, tokens_to_sentences
 import parakeet_mlx.parakeet
 from parakeet_mlx.audio import get_logmel as mlx_get_logmel
-from parakeet_mlx.audio import hanning, stft
 from parakeet_mlx.parakeet import Beam, DecodingConfig, Greedy
+
+# `python -I` leaves this script's directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nemo_features  # noqa: E402
 
 MODEL_ID = "mlx-community/parakeet-tdt-0.6b-v3"
 MODEL_REVISION = "ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15"
@@ -83,25 +92,16 @@ FIXTURE_DIR = Path(__file__).resolve().parent / "reference"
 CLIP_PATH = FIXTURE_DIR / "librivox_7s.flac"
 
 
-def get_logmel(x: mx.array, args) -> mx.array:
-    """parakeet_mlx.audio.get_logmel with the true STFT magnitude.
+def nemo_logmel(preprocessor: dict):
+    """A drop-in for parakeet_mlx.audio.get_logmel that computes NeMo's
+    log-mel for the config's `preprocessor` section, shaped (1, frames,
+    features)."""
 
-    Only the magnitude line differs. The config in use (hann window,
-    per_feature normalisation, no pad_to) is asserted in main().
-    """
-    if args.preemph is not None:
-        x = mx.concat([x[:1], x[1:] - args.preemph * x[:-1]], axis=0)
-    window = hanning(args.win_length).astype(x.dtype)
-    x = stft(x, args.n_fft, args.hop_length, args.win_length, window)
-    x = mx.abs(x)  # stock parakeet-mlx: |re| + |im|
-    if args.mag_power != 1.0:
-        x = mx.power(x, args.mag_power)
-    x = mx.matmul(args._filterbanks.astype(x.dtype), x.T)
-    x = mx.log(x + 1e-5)
-    mean = mx.mean(x, axis=1, keepdims=True)
-    std = mx.std(x, axis=1, keepdims=True)
-    x = (x - mean) / (std + 1e-5)
-    return mx.expand_dims(x.T, axis=0)
+    def get_logmel(x: mx.array, args) -> mx.array:
+        mel = nemo_features.logmel(np.array(x, dtype=np.float32), preprocessor)
+        return mx.expand_dims(mx.array(mel), axis=0)
+
+    return get_logmel
 
 
 def make_clip(source_mp3: Path) -> None:
@@ -221,14 +221,14 @@ def clip_samples(sample_rate: int) -> np.ndarray:
 def architecture_references() -> None:
     """Greedy transcripts of the clip for ARCHITECTURE_MODELS.
 
-    Each model runs end to end, from the float32 samples through the
-    true-magnitude log-mel, as the Rust smoke tests do.
+    Each model runs end to end, from the float32 samples through NeMo's
+    log-mel, as the Rust smoke tests do.
     """
     models = []
     for model_id, revision, architecture in ARCHITECTURE_MODELS:
         model, config = load_model(model_id, revision)
         pre = model.preprocessor_config
-        assert pre.window == "hann" and pre.normalize == "per_feature" and pre.pad_to == 0
+        get_logmel = nemo_logmel(config["preprocessor"])
         mel = get_logmel(mx.array(clip_samples(pre.sample_rate)), pre)
         result = model.generate(mel)[0]
         print(f"{architecture:8}:", result.text)
@@ -242,7 +242,10 @@ def architecture_references() -> None:
         )
     summary = {
         "generator": "tests/fixtures/generate_reference.py --architectures",
-        "versions": {pkg: version(pkg) for pkg in ["parakeet-mlx", "mlx", "mlx-cpu", "numpy"]},
+        "versions": {
+            pkg: version(pkg)
+            for pkg in ["parakeet-mlx", "mlx", "mlx-cpu", "nemo-toolkit", "torch", "numpy"]
+        },
         "dtype": "float32",
         "device": "cpu",
         "audio": CLIP_PATH.name,
@@ -274,7 +277,7 @@ def main() -> None:
 
     model, config = load_model()
     pre = model.preprocessor_config
-    assert pre.window == "hann" and pre.normalize == "per_feature" and pre.pad_to == 0
+    get_logmel = nemo_logmel(config["preprocessor"])
     parakeet_mlx.parakeet.get_logmel = get_logmel
 
     sr = pre.sample_rate
@@ -305,11 +308,12 @@ def main() -> None:
     full_features, full_lengths = model.encoder(mel)
     greedy_full_mel = decode(model, full_features, full_lengths, Greedy())
 
-    # Stock parakeet-mlx front end, for the record.
-    l1_mel = mlx_get_logmel(audio_mx, pre)
-    l1_features, l1_lengths = model.encoder(l1_mel)
-    l1_greedy = decode(model, l1_features, l1_lengths, Greedy())
-    l1_diff = np.abs(np.array(l1_mel) - mel_np)
+    # Stock parakeet-mlx front end, for the record. It has one more frame
+    # than NeMo's valid length; compare the frames both have.
+    stock_mel = mlx_get_logmel(audio_mx, pre)
+    stock_features, stock_lengths = model.encoder(stock_mel)
+    stock_greedy = decode(model, stock_features, stock_lengths, Greedy())
+    stock_diff = np.abs(np.array(stock_mel)[:, : mel_np.shape[1]] - mel_np)
 
     # Reference streaming: feed fixed-size chunks through StreamingParakeet.
     streaming = []
@@ -344,7 +348,10 @@ def main() -> None:
         "generator": "tests/fixtures/generate_reference.py",
         "versions": {
             pkg: version(pkg)
-            for pkg in ["parakeet-mlx", "mlx", "mlx-cpu", "numpy", "librosa", "soundfile"]
+            for pkg in [
+                "parakeet-mlx", "mlx", "mlx-cpu", "nemo-toolkit", "torch", "numpy", "librosa",
+                "soundfile",
+            ]
         }
         | {"libsndfile": sf.__libsndfile_version__},
         "model_id": MODEL_ID,
@@ -377,10 +384,10 @@ def main() -> None:
         "greedy_full_precision_mel": greedy_full_mel,
         "beam": {"beam_size": BEAM_SIZE, **beam},
         "streaming": streaming,
-        "parakeet_mlx_l1_magnitude": {
-            "mel_max_abs_diff": float(l1_diff.max()),
-            "mel_mean_abs_diff": float(l1_diff.mean()),
-            "greedy": l1_greedy,
+        "parakeet_mlx_stock": {
+            "mel_max_abs_diff": float(stock_diff.max()),
+            "mel_mean_abs_diff": float(stock_diff.mean()),
+            "greedy": stock_greedy,
         },
     }
     with open(FIXTURE_DIR / "reference.json", "w") as f:
@@ -391,7 +398,7 @@ def main() -> None:
     print("beam   :", beam["text"])
     for s in streaming:
         print(f"stream {s['context_size']}:", s["text"])
-    print("stock  :", l1_greedy["text"])
+    print("stock  :", stock_greedy["text"])
     print("full   :", greedy_full_mel["text"])
 
 
