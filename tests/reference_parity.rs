@@ -20,7 +20,8 @@ use std::collections::HashMap;
 use candle::{DType, Device, IndexOp, Tensor};
 use parakeet_candle_rs::parakeet::{
     AlignedResult, AlignedToken, Architecture, Beam, Decoding, DecodingConfig, ParakeetModel,
-    PreprocessArgs, StreamingAttention, StreamingConfig, get_logmel, load_audio,
+    PreprocessArgs, StreamingAttention, StreamingConfig, UndecodablePackets, get_logmel,
+    load_audio,
 };
 use serde::Deserialize;
 
@@ -400,6 +401,7 @@ fn transcribe_file_matches_reference() {
             &fixture_dir().join(&reference.audio.file),
             &DecodingConfig::default(),
             None,
+            UndecodablePackets::Fail,
         )
         .unwrap();
     let stock = &reference.parakeet_mlx_l1_magnitude;

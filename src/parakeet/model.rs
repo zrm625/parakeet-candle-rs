@@ -7,7 +7,7 @@ use candle_nn::VarBuilder;
 use crate::parakeet::alignment::{
     AlignedResult, SentenceConfig, sentences_to_result, tokens_to_sentences,
 };
-use crate::parakeet::audio::{AudioReader, PreprocessArgs, get_logmel, load_audio};
+use crate::parakeet::audio::{AudioReader, PreprocessArgs, UndecodablePackets, get_logmel};
 use crate::parakeet::chunking::{self, ChunkProgress, Chunking};
 use crate::parakeet::conformer::{Conformer, ConformerArgs};
 use crate::parakeet::ctc::{AuxCTCArgs, ConvASRDecoder, ConvASRDecoderArgs, CtcDecoder};
@@ -346,7 +346,7 @@ impl ParakeetModel {
     /// Compute each row with [`get_logmel`] from mono `f32` samples at
     /// [`Self::sample_rate`] and this model's
     /// [`preprocessor_config`](Self::preprocessor_config). Mix multichannel
-    /// audio down and resample it first; [`load_audio`] and [`AudioReader`]
+    /// audio down and resample it first; [`load_audio`](crate::parakeet::load_audio) and [`AudioReader`]
     /// do both for files. Features computed at another rate or with other
     /// settings give a wrong transcript without an error.
     ///
@@ -412,25 +412,33 @@ impl ParakeetModel {
     /// A file with less than one hop of audio, including an empty file,
     /// gives an empty result, as it does with
     /// [`transcribe_file_streaming`](Self::transcribe_file_streaming). A
-    /// packet that fails to decode is an error; see [`AudioReader`]. A
-    /// decoding the model doesn't support is an error, as with
-    /// [`generate`](Self::generate), and the file isn't read.
+    /// packet that fails to decode is handled as `undecodable` says: an
+    /// error, or silence counted in
+    /// [`AlignedResult::replaced_packets`]. A decoding the model doesn't
+    /// support is an error, as with [`generate`](Self::generate), and the
+    /// file isn't read.
     pub fn transcribe(
         &self,
         path: &Path,
         config: &DecodingConfig,
         chunking: Option<Chunking>,
+        undecodable: UndecodablePackets,
     ) -> Result<AlignedResult> {
         self.check_decoding(config)?;
-        let Some(chunking) = chunking else {
-            let audio = load_audio(path, self.sample_rate())?;
-            return self.generate_samples(&audio, config);
+        let window = chunking
+            .map(|c| c.window(self.sample_rate(), self.preprocessor.hop_length()))
+            .transpose()?;
+        let mut reader = AudioReader::open(path, self.sample_rate(), undecodable)?;
+        let audio = reader.read_to_end()?;
+        let result = match window {
+            None => self.generate_samples(&audio, config)?,
+            Some(window) => {
+                chunking::transcribe_slice(&audio, window, &config.sentence, |samples| {
+                    self.generate_samples(samples, config)
+                })?
+            }
         };
-        let window = chunking.window(self.sample_rate(), self.preprocessor.hop_length())?;
-        let audio = load_audio(path, self.sample_rate())?;
-        chunking::transcribe_slice(&audio, window, &config.sentence, |samples| {
-            self.generate_samples(samples, config)
-        })
+        Ok(result.with_replaced_packets(reader.replaced_packets()))
     }
 
     /// Transcribes an audio file in overlapping windows, reading it
@@ -445,28 +453,30 @@ impl ParakeetModel {
     /// [`transcribe`](Self::transcribe) with the same chunking. An
     /// error from `on_progress` stops transcription and is returned.
     ///
-    /// Short and empty files give an empty result, and an undecodable
-    /// packet or unsupported decoding is an error, as with
-    /// [`transcribe`](Self::transcribe).
+    /// Short and empty files give an empty result, and an unsupported
+    /// decoding is an error, as with [`transcribe`](Self::transcribe).
+    /// `undecodable` also works as it does there.
     pub fn transcribe_file_streaming(
         &self,
         path: &Path,
         config: &DecodingConfig,
         chunking: Chunking,
+        undecodable: UndecodablePackets,
         on_progress: impl FnMut(ChunkProgress<'_>) -> Result<()>,
     ) -> Result<AlignedResult> {
         self.check_decoding(config)?;
         let sample_rate = self.sample_rate();
         let hop_length = self.preprocessor.hop_length();
         let window = chunking.window(sample_rate, hop_length)?;
-        let mut reader = AudioReader::open(path, sample_rate)?;
-        chunking::transcribe_source(
+        let mut reader = AudioReader::open(path, sample_rate, undecodable)?;
+        let result = chunking::transcribe_source(
             &mut reader,
             window,
             &config.sentence,
             |samples| self.generate_samples(samples, config),
             on_progress,
-        )
+        )?;
+        Ok(result.with_replaced_packets(reader.replaced_packets()))
     }
 
     /// Starts an incremental transcription session with a rotating encoder

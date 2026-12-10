@@ -33,7 +33,9 @@
 //! ```no_run
 //! use candle::{DType, Device};
 //! use candle_nn::VarBuilder;
-//! use parakeet_candle_rs::parakeet::{Chunking, DecodingConfig, from_config_value, parse_config};
+//! use parakeet_candle_rs::parakeet::{
+//!     Chunking, DecodingConfig, UndecodablePackets, from_config_value, parse_config,
+//! };
 //!
 //! # fn main() -> anyhow::Result<()> {
 //! let device = Device::Cpu;
@@ -48,6 +50,7 @@
 //!     std::path::Path::new("speech.wav"),
 //!     &DecodingConfig::default(),
 //!     Some(Chunking::new(60.0, 15.0)?), // 60 s windows, 15 s overlap
+//!     UndecodablePackets::Fail,          // a damaged packet is an error
 //! )?;
 //! println!("{}", result.text());
 //! for sentence in result.sentences() {
