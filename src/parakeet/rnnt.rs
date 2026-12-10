@@ -4,7 +4,9 @@ use candle::{D, DType, IndexOp, Result, Tensor};
 use candle_nn::{Embedding, Linear, Module, VarBuilder};
 
 use crate::parakeet::alignment::AlignedToken;
-use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, confidence_from_logits};
+use crate::parakeet::decoder::{
+    Decoder, DecoderState, Transducer, WindowEnd, confidence_from_logits,
+};
 use crate::parakeet::model::DecodingConfig;
 use crate::parakeet::tokenizer;
 
@@ -381,6 +383,7 @@ impl Decoder for RnntDecoder {
         feature: &Tensor,
         state: &DecoderState,
         _config: &DecodingConfig,
+        _end: WindowEnd,
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
         let length = feature.dim(1)?;
         let tr = self.time_ratio;
@@ -516,6 +519,7 @@ mod tests {
                 &test_features(4),
                 &DecoderState::default(),
                 &DecodingConfig::default(),
+                WindowEnd::UtteranceEnd,
             )
         })
         .unwrap();
@@ -536,6 +540,7 @@ mod tests {
                 &test_features(4),
                 &DecoderState::default(),
                 &DecodingConfig::default(),
+                WindowEnd::UtteranceEnd,
             )
         })
         .unwrap();

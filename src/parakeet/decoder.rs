@@ -10,6 +10,7 @@ use candle::{D, Result, Tensor};
 use candle_nn::ops::softmax;
 
 use crate::parakeet::alignment::AlignedToken;
+use crate::parakeet::ctc::OpenToken;
 use crate::parakeet::model::DecodingConfig;
 use crate::parakeet::rnnt::{JointNetwork, PredictNetwork};
 
@@ -17,27 +18,48 @@ use crate::parakeet::rnnt::{JointNetwork, PredictNetwork};
 pub(crate) trait Decoder: fmt::Debug + Send + Sync {
     fn vocabulary(&self) -> &[String];
 
-    /// Decodes one utterance.
+    /// Decodes one window of an utterance.
     ///
     /// `features` is `(1, T, D)` where every one of the `T` frames is valid.
     /// `state` is the decoder state at the first frame. Use
     /// `DecoderState::default()` at the start of an utterance, or the state
-    /// returned for the previous window when streaming. Returns the tokens and
-    /// the state after the last frame.
+    /// returned for the previous window when streaming. `end` says whether
+    /// the window ends the utterance. Returns the tokens, timed from the
+    /// first frame, and the state after the last frame.
     ///
-    /// Callers go through [`decode_frames`], which handles `T == 0`, so
-    /// implementations may assume `T >= 1`.
+    /// Callers go through [`decode_window`] or [`decode_last_window`].
+    /// They skip a window with `T == 0` unless it ends the utterance, so
+    /// implementations may assume `T >= 1` when `end` is
+    /// [`WindowEnd::MoreFrames`].
     fn decode(
         &self,
         features: &Tensor,
         state: &DecoderState,
         config: &DecodingConfig,
+        end: WindowEnd,
     ) -> Result<(Vec<AlignedToken>, DecoderState)>;
 }
 
-/// Decodes `features` with `decoder`. An empty window yields no tokens and
-/// leaves the state unchanged, without running the network.
-pub(crate) fn decode_frames(
+/// Whether more frames of the utterance follow the window being decoded.
+///
+/// A CTC token ends where the next token starts, so CTC holds its last
+/// token in the state until the next window or the end of the utterance
+/// shows where it ends. The transducers ignore this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowEnd {
+    /// A later call continues the utterance from the returned state.
+    MoreFrames,
+    /// The window ends the utterance.
+    UtteranceEnd,
+}
+
+/// Decodes a window that later windows continue. Returns the tokens and
+/// the state to pass with the next window. An empty window yields no
+/// tokens and leaves the state unchanged, without running the network.
+///
+/// Tokens the decoder holds open come out of a later call: pass the
+/// utterance's last window, even an empty one, to [`decode_last_window`].
+pub(crate) fn decode_window(
     decoder: &dyn Decoder,
     features: &Tensor,
     state: &DecoderState,
@@ -46,7 +68,19 @@ pub(crate) fn decode_frames(
     if features.dim(1)? == 0 {
         return Ok((Vec::new(), state.clone()));
     }
-    decoder.decode(features, state, config)
+    decoder.decode(features, state, config, WindowEnd::MoreFrames)
+}
+
+/// Decodes the last window of an utterance, which may be empty, and
+/// returns every token not yet returned, timed from its first frame.
+pub(crate) fn decode_last_window(
+    decoder: &dyn Decoder,
+    features: &Tensor,
+    state: &DecoderState,
+    config: &DecodingConfig,
+) -> Result<Vec<AlignedToken>> {
+    let (tokens, _) = decoder.decode(features, state, config, WindowEnd::UtteranceEnd)?;
+    Ok(tokens)
 }
 
 /// Decoder state for one utterance, carried from one decode call to the
@@ -59,13 +93,13 @@ pub(crate) fn decode_frames(
 ///   last emitted token (see [`DecoderState::forget_last_token`]).
 /// - TDT also carries the frames its last step advances past the end of
 ///   the decoded window, so the next call starts that many frames in.
-/// - CTC carries the label of the last decoded frame, so a label repeated
-///   across the boundary collapses into one token.
+/// - CTC carries its last token, whose end the next window decides. A
+///   label repeated across the boundary continues it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DecoderState {
     predictor: Option<PredictorContext>,
     pending_advance: usize,
-    previous_label: Option<usize>,
+    open_token: Option<OpenToken>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,15 +147,15 @@ impl DecoderState {
         }
     }
 
-    /// CTC: the label of the last decoded frame, blank included.
-    pub(crate) fn previous_label(&self) -> Option<usize> {
-        self.previous_label
+    /// CTC: the last token, which has no end yet.
+    pub(crate) fn open_token(&self) -> Option<&OpenToken> {
+        self.open_token.as_ref()
     }
 
-    /// The CTC state after a frame labelled `label`.
-    pub(crate) fn after_label(label: usize) -> Self {
+    /// The CTC state with `token` open.
+    pub(crate) fn with_open_token(token: Option<OpenToken>) -> Self {
         Self {
-            previous_label: Some(label),
+            open_token: token,
             ..Self::default()
         }
     }
@@ -182,12 +216,20 @@ pub(crate) fn confidence_from_logits(logits: &Tensor, vocab_size: usize) -> Resu
     Ok(1.0 - (entropy / max_entropy))
 }
 
-pub(crate) fn confidence_from_span(probs: &Tensor, vocab_size: usize) -> Result<f64> {
+/// The entropy of each frame's distribution. `probs` is `(1, T, V)`.
+pub(crate) fn frame_entropies(probs: &Tensor) -> Result<Vec<f32>> {
     let log_probs = (probs + 1e-10)?.log()?;
-    let entropy = (probs * &log_probs)?.sum(D::Minus1)?.neg()?;
-    let avg_entropy = entropy.mean_all()?.to_vec0::<f32>()? as f64;
+    (probs * &log_probs)?
+        .sum(D::Minus1)?
+        .neg()?
+        .squeeze(0)?
+        .to_vec1::<f32>()
+}
+
+/// Confidence from the mean frame entropy over a span.
+pub(crate) fn confidence_from_entropy(mean_entropy: f64, vocab_size: usize) -> f64 {
     let max_entropy = (vocab_size as f64).ln();
-    Ok(1.0 - (avg_entropy / max_entropy))
+    1.0 - (mean_entropy / max_entropy)
 }
 
 /// Runs `f` on another thread and returns its result, or panics if it takes
@@ -235,6 +277,7 @@ mod tests {
             _: &Tensor,
             _: &DecoderState,
             _: &DecodingConfig,
+            _: WindowEnd,
         ) -> Result<(Vec<AlignedToken>, DecoderState)> {
             panic!("decode must not run on an empty window")
         }
@@ -253,7 +296,7 @@ mod tests {
         );
         let state = DecoderState::after_emitting(7, lstm);
         let features = Tensor::zeros((1, 0, 4), DType::F32, &Device::Cpu).unwrap();
-        let (tokens, next) = decode_frames(
+        let (tokens, next) = decode_window(
             &PanicsOnDecode,
             &features,
             &state,
@@ -302,13 +345,15 @@ mod tests {
     }
 
     #[test]
-    fn confidence_from_span_returns_valid_range() {
+    fn confidence_from_entropy_returns_valid_range() {
         let mut data = vec![0.1f32; 12];
         for i in 0..3 {
             data[i * 4] = 0.7;
         }
         let probs = Tensor::from_vec(data, (1, 3, 4), &Device::Cpu).unwrap();
-        let conf = confidence_from_span(&probs, 4).unwrap();
+        let entropies = frame_entropies(&probs).unwrap();
+        let mean = entropies.iter().map(|&e| f64::from(e)).sum::<f64>() / 3.0;
+        let conf = confidence_from_entropy(mean, 4);
         assert!(
             conf > 0.0,
             "confidence should be positive for peaked distribution, got {conf}"
