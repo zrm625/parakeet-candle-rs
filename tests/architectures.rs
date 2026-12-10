@@ -24,8 +24,8 @@ use candle::{DType, Device, Result, Shape, Tensor};
 use candle_nn::var_builder::SimpleBackend;
 use candle_nn::{Init, VarBuilder};
 use parakeet_candle_rs::parakeet::{
-    AlignedResult, Architecture, DecodingConfig, ParakeetModel, from_config_value, get_logmel,
-    parse_config,
+    AlignedResult, Architecture, Beam, Chunking, Decoding, DecodingConfig, ParakeetModel,
+    StreamingAttention, StreamingConfig, from_config_value, get_logmel, parse_config,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -318,12 +318,8 @@ fn synthetic_model(architecture: Architecture, mlx_layout: bool) -> ParakeetMode
 /// Decodes one second of a tone into each token's text, start and duration
 /// in encoder frames.
 fn decode(model: &ParakeetModel) -> Vec<(String, usize, usize)> {
-    let audio: Vec<f32> = (0..100 * HOP)
-        .map(|i| (i as f32 * 0.05).sin() * 0.5)
-        .collect();
-    let mel = get_logmel(&audio, model.preprocessor_config(), &Device::Cpu).unwrap();
     let result = model
-        .generate(&mel, &DecodingConfig::default())
+        .generate(&tone_mel(model), &DecodingConfig::default())
         .unwrap()
         .swap_remove(0);
     let frame_secs = (SUBSAMPLING * HOP) as f64 / 16_000.0;
@@ -385,6 +381,107 @@ fn synthetic_tdt_ctc_loads_and_decodes() {
             "mlx_layout {mlx_layout}"
         );
     }
+}
+
+/// One second of a tone as a log-mel batch for `model`.
+fn tone_mel(model: &ParakeetModel) -> Tensor {
+    let audio: Vec<f32> = (0..100 * HOP)
+        .map(|i| (i as f32 * 0.05).sin() * 0.5)
+        .collect();
+    get_logmel(&audio, model.preprocessor_config(), &Device::Cpu).unwrap()
+}
+
+#[test]
+fn beam_search_on_rnnt_or_ctc_is_an_error() {
+    // Beam search used to fall back to greedy decoding without a word.
+    let beam = DecodingConfig {
+        decoding: Decoding::Beam(Beam::new(2).unwrap()),
+        ..DecodingConfig::default()
+    };
+    let streaming = StreamingConfig {
+        left_context: 4,
+        right_context: 1,
+        depth: 1,
+        attention: StreamingAttention::default(),
+    };
+    for architecture in [Architecture::Rnnt, Architecture::Ctc] {
+        assert!(!architecture.supports_beam());
+        let model = synthetic_model(architecture, true);
+        // The file doesn't exist: the decoding is checked before it is read.
+        let missing = std::path::Path::new("missing.wav");
+        let chunking = Chunking::new(3.0, 1.0).unwrap();
+        let errors = [
+            model.generate(&tone_mel(&model), &beam).map(drop),
+            model.transcribe(missing, &beam, None).map(drop),
+            model.transcribe(missing, &beam, Some(chunking)).map(drop),
+            model
+                .transcribe_file_streaming(missing, &beam, chunking, |_| Ok(()))
+                .map(drop),
+            model.stream(streaming, beam.clone()).map(drop),
+        ];
+        for (call, result) in errors.into_iter().enumerate() {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "beam search needs a TDT or TDT-CTC model, but the model is {architecture:?}"
+                )),
+                "{architecture:?} call {call}: {err}"
+            );
+        }
+    }
+    for architecture in [Architecture::Tdt, Architecture::TdtCtc] {
+        assert!(architecture.supports_beam());
+        let model = synthetic_model(architecture, true);
+        model.generate(&tone_mel(&model), &beam).unwrap();
+        model.stream(streaming, beam.clone()).unwrap();
+    }
+}
+
+/// Returns the messages this crate logs on this thread while running `f`.
+fn captured_logs(f: impl FnOnce()) -> Vec<String> {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RECORDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.target().starts_with("parakeet_candle_rs")
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                RECORDS.with_borrow_mut(|r| r.push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+    RECORDS.with_borrow_mut(Vec::clear);
+    f();
+    RECORDS.with_borrow_mut(std::mem::take)
+}
+
+#[test]
+fn transcribe_logs_features_from_its_only_encoder_pass() {
+    // `--debug` used to run the front end and encoder once for its own
+    // output and then again to transcribe. The transcription now logs what
+    // it computes, so `--debug` needs no second pass.
+    let model = synthetic_model(Architecture::Rnnt, true);
+    let clip = fixture_dir().join("librivox_7s.flac");
+    let logs = captured_logs(|| {
+        model
+            .transcribe(&clip, &DecodingConfig::default(), None)
+            .unwrap();
+    });
+    let count = |prefix: &str| logs.iter().filter(|m| m.starts_with(prefix)).count();
+    assert_eq!(count("audio "), 1, "{logs:?}");
+    assert_eq!(count("mel dims=[1, "), 1, "{logs:?}");
+    assert_eq!(count("encoder features dims=[1, "), 1, "{logs:?}");
 }
 
 #[test]

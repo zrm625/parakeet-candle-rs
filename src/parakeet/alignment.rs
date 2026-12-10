@@ -312,8 +312,8 @@ pub fn sentences_to_result(sentences: &[AlignedSentence]) -> AlignedResult {
 /// `a`'s overlap tokens, uses the longest common subsequence instead. If
 /// every token in `a` ends by the earliest start in `b`, concatenates them.
 /// If either overlap region has fewer than two tokens, or no tokens match,
-/// splits at the midpoint between the latest end in `a` and the earliest
-/// start in `b`.
+/// cuts at the midpoint between the latest end in `a` and the earliest start
+/// in `b`: tokens that start before the cut come from `a`, the rest from `b`.
 #[must_use]
 pub(crate) fn merge_overlapping(
     a: &[AlignedToken],
@@ -369,11 +369,14 @@ fn find_overlap(a: &[AlignedToken], b: &[AlignedToken], overlap_duration: f64) -
     }
 }
 
-/// Keeps the tokens of `a` that end by `cutoff` and those of `b` that start
-/// at or after it.
+/// Keeps the tokens of `a` that start before `cutoff` and those of `b` that
+/// start at or after it.
+///
+/// Each token goes to the side that owns its start, so a word that straddles
+/// the cut is kept once, from `a`, instead of being dropped from both sides.
 fn split_at(a: &[AlignedToken], b: &[AlignedToken], cutoff: f64) -> Vec<AlignedToken> {
     a.iter()
-        .filter(|t| t.end <= cutoff)
+        .filter(|t| t.start < cutoff)
         .chain(b.iter().filter(|t| t.start >= cutoff))
         .cloned()
         .collect()
@@ -735,14 +738,30 @@ mod tests {
         // Token 1 ends at 3.0, after `b` starts at 2.5, but `a`'s last
         // token ends at 0.7. The chunks overlap, so they must not be
         // concatenated; with one overlap token in `a`, they split at the
-        // midpoint 2.75.
+        // midpoint 2.75. Token 1 starts before it, so `a` keeps it, and
+        // `b`'s token 3 starts before it too, so `b` drops it.
         let a = vec![tok(1, " a", 0.0, 3.0), tok(2, " b", 0.5, 0.2)];
         let b = vec![tok(3, " c", 2.5, 0.2), tok(4, " d", 3.5, 0.2)];
         let ids: Vec<usize> = merge_overlapping(&a, &b, 0.1)
             .iter()
             .map(|t| t.id)
             .collect();
-        assert_eq!(ids, vec![2, 4]);
+        assert_eq!(ids, vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn merge_split_keeps_token_straddling_the_cut_once() {
+        // Each side has one overlap token, so the merge cuts at the midpoint
+        // (2.2 + 2.0) / 2 = 2.1. Both chunks hold "word" from 2.0 to 2.2,
+        // across the cut. It used to be dropped from both sides, since `a`'s
+        // copy ends after the cut and `b`'s starts before it.
+        let a = vec![tok(1, " so", 1.0, 0.2), tok(2, " word", 2.0, 0.2)];
+        let b = vec![tok(2, " word", 2.0, 0.2), tok(3, " next", 3.0, 0.2)];
+        let ids: Vec<usize> = merge_overlapping(&a, &b, 0.1)
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3]);
     }
 
     #[test]

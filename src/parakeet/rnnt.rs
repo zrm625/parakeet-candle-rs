@@ -377,7 +377,8 @@ impl Decoder for RnntDecoder {
         &self.vocabulary
     }
 
-    /// Always greedy; `config.decoding` is ignored.
+    /// Always greedy; `config.decoding` is ignored, since `ParakeetModel`
+    /// rejects beam search for RNNT before decoding.
     fn decode(
         &self,
         feature: &Tensor,
