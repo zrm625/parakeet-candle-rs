@@ -2,8 +2,9 @@
 
 `tests/reference_parity.rs` compares parakeet-candle-rs with
 [parakeet-mlx](https://github.com/senstella/parakeet-mlx), the implementation
-this crate follows module by module. The fixtures in `reference/` come from
-`generate_reference.py`.
+this crate follows module by module, fed the log-mel features of NeMo, which
+trained the models. The fixtures in `reference/` come from
+`generate_reference.py` and `generate_frontend.py`.
 
 ## Files
 
@@ -13,7 +14,10 @@ this crate follows module by module. The fixtures in `reference/` come from
 | `reference/tensors.safetensors` | Reference log-mel (f16), eight full encoder frames, and per-frame and per-channel encoder statistics (f32). |
 | `reference/reference.json` | Versions, model revision, preprocessor config, audio checksums, and the greedy, beam, and streaming transcripts with token ids, timestamps, and confidences. |
 | `reference/architectures.json` | Greedy transcripts of the clip, with tokens, from the RNNT, CTC, and TDT-CTC models, for `tests/architectures.rs`. |
-| `generate_reference.py` | Generator. |
+| `reference/frontend.json` | NeMo's log-mel of a synthetic signal for several front-end configs, for `tests/frontend.rs`. |
+| `generate_reference.py` | Generator for everything except `frontend.json`. |
+| `generate_frontend.py` | Generator for `frontend.json`. |
+| `nemo_features.py` | Loads NeMo's log-mel front end for both generators. |
 | `requirements.txt` | Exact Python package versions used for the committed fixtures. |
 
 ## Audio source
@@ -39,10 +43,18 @@ MP3 differently; the generator then stops instead of writing new goldens.
   so it runs on Linux. Model: `mlx-community/parakeet-tdt-0.6b-v3` at
   revision `ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15`.
 - **Precision:** float32 weights and audio. parakeet-mlx defaults to bfloat16.
-- **STFT magnitude:** stock parakeet-mlx computes `|re| + |im|`. NeMo, which
-  trained the model, and parakeet-candle-rs both use `sqrt(re² + im²)`. The
-  generator patches parakeet-mlx to use the true magnitude. It still records
-  the stock mel difference and transcript under `parakeet_mlx_l1_magnitude`.
+- **Log-mel front end:** NeMo 3.0.0's `FilterbankFeatures`, which the
+  models were trained with, in evaluation mode. `nemo_features.py` loads it
+  from the installed `nemo-toolkit` without the rest of NeMo. The generator
+  uses it for every log-mel, including the ones parakeet-mlx computes while
+  streaming. parakeet-mlx's own front end differs from NeMo's in six ways:
+  its log guard (`1e-5` instead of `2**-24`), periodic instead of symmetric
+  window, window at the start instead of the centre of the `n_fft` frame,
+  reflect instead of zero STFT padding, one extra frame past NeMo's valid
+  length, biased instead of unbiased standard deviation, and the STFT
+  magnitude (`|re| + |im|`). On the clip its mel differs from NeMo's by up
+  to about 5. The generator records that difference and the resulting
+  transcript under `parakeet_mlx_stock`.
 - **Local attention on CPU:** streaming uses parakeet-mlx's local attention,
   whose kernels are Metal-only. The generator replaces them with equivalent
   MLX ops. With a context wider than the clip, the replacement matches full
@@ -62,12 +74,26 @@ compares the text with `reference/architectures.json`:
 | `mlx-community/parakeet-ctc-0.6b` | CTC | `cab8442993d67d7343d5d41971203cf663dc7009` |
 | `mlx-community/parakeet-tdt_ctc-110m` | TDT-CTC | `d62547387c356a1ab6bb3d85d98b2103f655282e` |
 
-The references come from the same parakeet-mlx setup as above: float32,
-CPU, and the true STFT magnitude. parakeet-mlx runs each model on the
-full-precision log-mel of the clip, as the Rust tests do. The tests allow
+The references come from the same setup as above: float32, CPU, and NeMo's
+log-mel. parakeet-mlx runs each model on the full-precision log-mel of the
+clip, as the Rust tests do. The tests allow
 one word edit, because these tests check that each architecture loads and
 decodes, not numerical parity. On the reference machine the Rust
 transcripts match exactly.
+
+## Front-end cases
+
+`reference/frontend.json` holds NeMo's log-mel of a short synthetic signal
+for front-end configs the shipped models don't use: each window, a window
+centred at an odd offset, `all_features` normalization, the `clamp` log
+guard and the named guard values, no pre-emphasis, `mag_power` 1, a length
+that isn't a whole number of hops, and a single frame. `tests/frontend.rs`
+compares `get_logmel` with it. `generate_frontend.py` writes it, in the same
+environment.
+
+NeMo 3.0.0 accepts `window: none` but its STFT then fails, so no case
+covers it. parakeet-candle-rs uses a rectangular window for it, as
+`torch.stft` does without a window.
 
 ## Run the tests
 
@@ -82,17 +108,25 @@ cargo test --release --test architectures -- --ignored --nocapture
 
 ## Regenerate the fixtures
 
-Use a throwaway virtual environment outside the repository:
+Use a throwaway virtual environment outside the repository.
+`requirements.txt` pins every package, so install it without dependency
+resolution: `nemo-toolkit` would otherwise pull in most of NeMo's
+dependencies, which the front end doesn't need. `torch` is the CPU build
+from the PyTorch index.
 
 ```sh
 uv venv -p 3.12 /tmp/parakeet-ref
-VIRTUAL_ENV=/tmp/parakeet-ref uv pip install -r tests/fixtures/requirements.txt
+VIRTUAL_ENV=/tmp/parakeet-ref uv pip install --no-deps \
+    --index-strategy unsafe-best-match \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
+    -r tests/fixtures/requirements.txt
 /tmp/parakeet-ref/bin/python -I tests/fixtures/generate_reference.py
 /tmp/parakeet-ref/bin/python -I tests/fixtures/generate_reference.py --architectures
+/tmp/parakeet-ref/bin/python -I tests/fixtures/generate_frontend.py
 ```
 
 The first command writes `reference.json` and `tensors.safetensors`. The
-second writes only `architectures.json`.
+second writes only `architectures.json`, and the third only `frontend.json`.
 
 To rebuild the clip from the source MP3 as well (needs ffmpeg), add
 `--source-mp3 path/to/art_of_war_01-02_sun_tzu_64kb.mp3`. A run takes about

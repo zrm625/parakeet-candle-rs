@@ -134,10 +134,10 @@ fn tokens(result: &AlignedResult) -> Vec<(String, usize, usize)> {
         .collect()
 }
 
-/// 191 whole hops and 159 samples. The last 159 samples add the 193rd mel
-/// frame, which starts encoder frame 24, so the tail must be decoded for
-/// the last frame to exist.
-const LEN: usize = 191 * HOP + 159;
+/// 193 whole hops and 159 samples: 193 mel frames, one per whole hop. The
+/// 193rd starts encoder frame 24 on its own and reads samples from the
+/// 159-sample tail, so the stream must decode both when it is finalized.
+const LEN: usize = 193 * HOP + 159;
 
 #[test]
 fn tdt_streaming_matches_offline() {

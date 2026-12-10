@@ -4,6 +4,8 @@
     "parakeet-mlx": "0.7.0",
     "mlx": "0.32.4",
     "mlx-cpu": "0.32.4",
+    "nemo-toolkit": "3.0.0",
+    "torch": "2.15.0+cpu",
     "numpy": "2.5.5"
   },
   "dtype": "float32",
@@ -20,198 +22,198 @@
           {
             "id": 77,
             "text": " this",
-            "start": 1.2,
+            "start": 1.12,
             "duration": 0.08,
-            "confidence": 0.9997928142547607
+            "confidence": 0.900020182132721
           },
           {
             "id": 58,
             "text": " is",
             "start": 1.44,
             "duration": 0.08,
-            "confidence": 0.972144365310669
+            "confidence": 0.987529456615448
           },
           {
             "id": 3,
             "text": " a",
             "start": 1.6,
             "duration": 0.08,
-            "confidence": 0.9468868374824524
+            "confidence": 0.9588385820388794
           },
           {
             "id": 99,
             "text": " li",
             "start": 1.76,
             "duration": 0.08,
-            "confidence": 0.9998719096183777
+            "confidence": 0.9998953342437744
           },
           {
             "id": 1016,
             "text": "b",
             "start": 1.84,
             "duration": 0.08,
-            "confidence": 0.985081136226654
+            "confidence": 0.9902566075325012
           },
           {
             "id": 167,
             "text": "ri",
             "start": 2.0,
             "duration": 0.08,
-            "confidence": 0.9997742176055908
+            "confidence": 0.9998007416725159
           },
           {
             "id": 1017,
             "text": "v",
             "start": 2.16,
             "duration": 0.08,
-            "confidence": 0.9999476075172424
+            "confidence": 0.9999530911445618
           },
           {
             "id": 1000,
             "text": "o",
             "start": 2.24,
             "duration": 0.08,
-            "confidence": 0.920343279838562
+            "confidence": 0.914954423904419
           },
           {
             "id": 1021,
             "text": "x",
             "start": 2.4,
             "duration": 0.08,
-            "confidence": 0.9996224045753479
+            "confidence": 0.9995614886283875
           },
           {
             "id": 975,
             "text": " record",
             "start": 2.56,
             "duration": 0.08,
-            "confidence": 0.9998509883880615
+            "confidence": 0.9998698234558105
           },
           {
             "id": 21,
             "text": "ing",
             "start": 2.88,
             "duration": 0.08,
-            "confidence": 0.9760847687721252
+            "confidence": 0.9796501398086548
           },
           {
             "id": 142,
             "text": " all",
             "start": 3.52,
             "duration": 0.08,
-            "confidence": 0.9009308218955994
+            "confidence": 0.9047859907150269
           },
           {
             "id": 99,
             "text": " li",
             "start": 3.84,
             "duration": 0.08,
-            "confidence": 0.9998730421066284
+            "confidence": 0.9999222159385681
           },
           {
             "id": 1016,
             "text": "b",
             "start": 4.0,
             "duration": 0.08,
-            "confidence": 0.9999765753746033
+            "confidence": 0.999980092048645
           },
           {
             "id": 167,
             "text": "ri",
             "start": 4.08,
             "duration": 0.08,
-            "confidence": 0.9967608451843262
+            "confidence": 0.9980083107948303
           },
           {
             "id": 1017,
             "text": "v",
             "start": 4.24,
             "duration": 0.08,
-            "confidence": 0.9998832941055298
+            "confidence": 0.9998970031738281
           },
           {
             "id": 1000,
             "text": "o",
             "start": 4.32,
             "duration": 0.08,
-            "confidence": 0.9041677713394165
+            "confidence": 0.9203137159347534
           },
           {
             "id": 1021,
             "text": "x",
             "start": 4.4,
             "duration": 0.08,
-            "confidence": 0.9384638071060181
+            "confidence": 0.9674659967422485
           },
           {
             "id": 975,
             "text": " record",
             "start": 4.64,
             "duration": 0.08,
-            "confidence": 0.9999305605888367
+            "confidence": 0.9999344348907471
           },
           {
             "id": 687,
             "text": "ings",
             "start": 4.88,
             "duration": 0.08,
-            "confidence": 0.9999291896820068
+            "confidence": 0.9999362826347351
           },
           {
             "id": 103,
             "text": " are",
             "start": 5.12,
             "duration": 0.08,
-            "confidence": 0.9999433755874634
+            "confidence": 0.9998757839202881
           },
           {
             "id": 35,
             "text": " in",
-            "start": 5.28,
+            "start": 5.2,
             "duration": 0.08,
-            "confidence": 0.9998934268951416
+            "confidence": 0.9986315965652466
           },
           {
             "id": 5,
             "text": " the",
             "start": 5.36,
             "duration": 0.08,
-            "confidence": 0.9988494515419006
+            "confidence": 0.9985513091087341
           },
           {
             "id": 887,
             "text": " pub",
             "start": 5.5200000000000005,
             "duration": 0.08,
-            "confidence": 0.9999966621398926
+            "confidence": 0.9999944567680359
           },
           {
             "id": 569,
             "text": "lic",
             "start": 5.6000000000000005,
             "duration": 0.08,
-            "confidence": 0.9993883371353149
+            "confidence": 0.9996838569641113
           },
           {
             "id": 26,
             "text": " d",
             "start": 5.76,
             "duration": 0.08,
-            "confidence": 0.9998550415039062
+            "confidence": 0.9989110231399536
           },
           {
             "id": 44,
             "text": "om",
-            "start": 5.84,
+            "start": 5.92,
             "duration": 0.08,
-            "confidence": 0.9000512361526489
+            "confidence": 0.9999991059303284
           },
           {
             "id": 164,
             "text": "ain",
             "start": 6.08,
             "duration": 0.08,
-            "confidence": 0.9999857544898987
+            "confidence": 0.9999808669090271
           }
         ]
       }
@@ -228,196 +230,196 @@
             "text": " this",
             "start": 1.2,
             "duration": 0.24,
-            "confidence": 0.9985525012016296
+            "confidence": 0.9982978105545044
           },
           {
             "id": 58,
             "text": " is",
             "start": 1.44,
-            "duration": 0.24,
-            "confidence": 0.9924384355545044
+            "duration": 0.16000000000000014,
+            "confidence": 0.9919652342796326
           },
           {
             "id": 3,
             "text": " a",
-            "start": 1.68,
-            "duration": 0.08000000000000007,
-            "confidence": 0.9978060126304626
+            "start": 1.6,
+            "duration": 0.15999999999999992,
+            "confidence": 0.9966815114021301
           },
           {
             "id": 99,
             "text": " li",
             "start": 1.76,
             "duration": 0.15999999999999992,
-            "confidence": 0.9978271722793579
+            "confidence": 0.9959602952003479
           },
           {
             "id": 1016,
             "text": "b",
             "start": 1.92,
             "duration": 0.08000000000000007,
-            "confidence": 0.9997087121009827
+            "confidence": 0.999792754650116
           },
           {
             "id": 167,
             "text": "ri",
             "start": 2.0,
             "duration": 0.16000000000000014,
-            "confidence": 0.9958449006080627
+            "confidence": 0.9794397354125977
           },
           {
             "id": 1017,
             "text": "v",
             "start": 2.16,
             "duration": 0.08000000000000007,
-            "confidence": 0.9810137152671814
+            "confidence": 0.9808952212333679
           },
           {
             "id": 1000,
             "text": "o",
             "start": 2.24,
-            "duration": 0.1599999999999997,
-            "confidence": 0.9826136827468872
+            "duration": 0.07999999999999963,
+            "confidence": 0.9993119239807129
           },
           {
             "id": 1021,
             "text": "x",
-            "start": 2.4,
-            "duration": 0.16000000000000014,
-            "confidence": 0.9996314644813538
+            "start": 2.32,
+            "duration": 0.2400000000000002,
+            "confidence": 0.966090977191925
           },
           {
             "id": 975,
             "text": " record",
             "start": 2.56,
             "duration": 0.31999999999999984,
-            "confidence": 0.9974000453948975
+            "confidence": 0.9971511960029602
           },
           {
             "id": 21,
             "text": "ing",
             "start": 2.88,
             "duration": 0.7200000000000002,
-            "confidence": 0.9999513626098633
+            "confidence": 0.9999108910560608
           },
           {
             "id": 142,
             "text": " all",
             "start": 3.6,
             "duration": 0.23999999999999977,
-            "confidence": 0.9963177442550659
+            "confidence": 0.9950667023658752
           },
           {
             "id": 99,
             "text": " li",
             "start": 3.84,
             "duration": 0.16000000000000014,
-            "confidence": 0.9983857274055481
+            "confidence": 0.9973859190940857
           },
           {
             "id": 1016,
             "text": "b",
             "start": 4.0,
             "duration": 0.08000000000000007,
-            "confidence": 0.9996175765991211
+            "confidence": 0.9997913241386414
           },
           {
             "id": 167,
             "text": "ri",
             "start": 4.08,
             "duration": 0.16000000000000014,
-            "confidence": 0.9955947399139404
+            "confidence": 0.9907886981964111
           },
           {
             "id": 1017,
             "text": "v",
             "start": 4.24,
             "duration": 0.08000000000000007,
-            "confidence": 0.9767540097236633
+            "confidence": 0.9800111651420593
           },
           {
             "id": 1000,
             "text": "o",
             "start": 4.32,
             "duration": 0.08000000000000007,
-            "confidence": 0.9984305500984192
+            "confidence": 0.9989359378814697
           },
           {
             "id": 1021,
             "text": "x",
             "start": 4.4,
             "duration": 0.16000000000000014,
-            "confidence": 0.9988735914230347
+            "confidence": 0.9991939663887024
           },
           {
             "id": 975,
             "text": " record",
             "start": 4.5600000000000005,
-            "duration": 0.3199999999999994,
-            "confidence": 0.9877832531929016
+            "duration": 0.23999999999999932,
+            "confidence": 0.985300600528717
           },
           {
             "id": 687,
             "text": "ings",
-            "start": 4.88,
-            "duration": 0.16000000000000014,
-            "confidence": 0.999371349811554
+            "start": 4.8,
+            "duration": 0.2400000000000002,
+            "confidence": 0.9993963837623596
           },
           {
             "id": 103,
             "text": " are",
             "start": 5.04,
             "duration": 0.16000000000000014,
-            "confidence": 0.9954549670219421
+            "confidence": 0.9979082345962524
           },
           {
             "id": 35,
             "text": " in",
             "start": 5.2,
             "duration": 0.16000000000000014,
-            "confidence": 0.989315390586853
+            "confidence": 0.9846150279045105
           },
           {
             "id": 5,
             "text": " the",
             "start": 5.36,
             "duration": 0.08000000000000007,
-            "confidence": 0.9972050189971924
+            "confidence": 0.9966849684715271
           },
           {
             "id": 887,
             "text": " pub",
             "start": 5.44,
             "duration": 0.23999999999999932,
-            "confidence": 0.9505972862243652
+            "confidence": 0.9457216858863831
           },
           {
             "id": 569,
             "text": "lic",
             "start": 5.68,
             "duration": 0.08000000000000007,
-            "confidence": 0.9999870657920837
+            "confidence": 0.9999886155128479
           },
           {
             "id": 26,
             "text": " d",
             "start": 5.76,
             "duration": 0.16000000000000014,
-            "confidence": 0.9961474537849426
+            "confidence": 0.993135392665863
           },
           {
             "id": 44,
             "text": "om",
             "start": 5.92,
             "duration": 0.16000000000000014,
-            "confidence": 0.9997560381889343
+            "confidence": 0.9997053146362305
           },
           {
             "id": 164,
             "text": "ain",
             "start": 6.08,
             "duration": 0.08000000000000007,
-            "confidence": 0.9999740123748779
+            "confidence": 0.9999819397926331
           }
         ]
       }
@@ -434,231 +436,231 @@
             "text": " This",
             "start": 1.28,
             "duration": 0.16,
-            "confidence": 0.9969670176506042
+            "confidence": 0.9906449317932129
           },
           {
             "id": 59,
             "text": " is",
             "start": 1.44,
             "duration": 0.16,
-            "confidence": 0.9988670945167542
+            "confidence": 0.997349202632904
           },
           {
             "id": 3,
             "text": " a",
             "start": 1.6,
             "duration": 0.08,
-            "confidence": 0.9847507476806641
+            "confidence": 0.9745572805404663
           },
           {
             "id": 199,
             "text": " L",
             "start": 1.68,
-            "duration": 0.16,
-            "confidence": 0.9332874417304993
+            "duration": 0.08,
+            "confidence": 0.9148553013801575
           },
           {
             "id": 681,
             "text": "ib",
             "start": 1.84,
             "duration": 0.08,
-            "confidence": 0.9368460774421692
+            "confidence": 0.9575321078300476
           },
           {
             "id": 94,
             "text": "ri",
             "start": 2.0,
             "duration": 0.08,
-            "confidence": 0.7895436882972717
+            "confidence": 0.7812316417694092
           },
           {
             "id": 989,
             "text": "v",
             "start": 2.16,
             "duration": 0.08,
-            "confidence": 0.9530075192451477
+            "confidence": 0.9559606313705444
           },
           {
             "id": 969,
             "text": "o",
             "start": 2.32,
             "duration": 0.08,
-            "confidence": 0.9329126477241516
+            "confidence": 0.8705655932426453
           },
           {
             "id": 996,
             "text": "x",
             "start": 2.4,
             "duration": 0.08,
-            "confidence": 0.9671202301979065
+            "confidence": 0.9295359253883362
           },
           {
             "id": 644,
             "text": " rec",
             "start": 2.64,
             "duration": 0.16,
-            "confidence": 0.9766867756843567
+            "confidence": 0.9542201161384583
           },
           {
             "id": 478,
             "text": "ord",
             "start": 2.8000000000000003,
-            "duration": 0.08,
-            "confidence": 0.9493407011032104
+            "duration": 0.16,
+            "confidence": 0.9455324411392212
           },
           {
             "id": 21,
             "text": "ing",
-            "start": 3.04,
-            "duration": 0.16,
-            "confidence": 0.9998741149902344
+            "start": 2.96,
+            "duration": 0.08,
+            "confidence": 0.9086084961891174
           },
           {
             "id": 986,
             "text": ".",
             "start": 3.44,
             "duration": 0.16,
-            "confidence": 0.9452987909317017
+            "confidence": 0.9240332841873169
           },
           {
             "id": 711,
             "text": " All",
             "start": 3.6,
             "duration": 0.08,
-            "confidence": 0.9972336292266846
+            "confidence": 0.9957408308982849
           },
           {
             "id": 199,
             "text": " L",
             "start": 3.7600000000000002,
             "duration": 0.16,
-            "confidence": 0.9577042460441589
+            "confidence": 0.9386650323867798
           },
           {
             "id": 681,
             "text": "ib",
             "start": 3.92,
             "duration": 0.08,
-            "confidence": 0.9358884692192078
+            "confidence": 0.9507620334625244
           },
           {
             "id": 94,
             "text": "ri",
             "start": 4.08,
             "duration": 0.08,
-            "confidence": 0.7855605483055115
+            "confidence": 0.7757037281990051
           },
           {
             "id": 989,
             "text": "v",
             "start": 4.24,
             "duration": 0.08,
-            "confidence": 0.9396041631698608
+            "confidence": 0.9417100548744202
           },
           {
             "id": 969,
             "text": "o",
             "start": 4.32,
             "duration": 0.08,
-            "confidence": 0.910225510597229
+            "confidence": 0.8675382137298584
           },
           {
             "id": 996,
             "text": "x",
             "start": 4.4,
             "duration": 0.08,
-            "confidence": 0.9311879873275757
+            "confidence": 0.8795627355575562
           },
           {
             "id": 644,
             "text": " rec",
             "start": 4.64,
-            "duration": 0.16,
-            "confidence": 0.9956533908843994
+            "duration": 0.08,
+            "confidence": 0.9919213056564331
           },
           {
             "id": 478,
             "text": "ord",
             "start": 4.8,
             "duration": 0.16,
-            "confidence": 0.9999982118606567
+            "confidence": 0.9999920129776001
           },
           {
             "id": 721,
             "text": "ings",
             "start": 4.96,
             "duration": 0.16,
-            "confidence": 0.9956092834472656
+            "confidence": 0.9898846745491028
           },
           {
             "id": 111,
             "text": " are",
             "start": 5.12,
             "duration": 0.16,
-            "confidence": 0.9999032020568848
+            "confidence": 0.999696671962738
           },
           {
             "id": 36,
             "text": " in",
             "start": 5.28,
             "duration": 0.08,
-            "confidence": 0.9996693134307861
+            "confidence": 0.9985825419425964
           },
           {
             "id": 6,
             "text": " the",
             "start": 5.36,
             "duration": 0.08,
-            "confidence": 0.9987396597862244
+            "confidence": 0.9955196380615234
           },
           {
             "id": 26,
             "text": " p",
             "start": 5.44,
             "duration": 0.16,
-            "confidence": 0.9955248832702637
+            "confidence": 0.9801374077796936
           },
           {
             "id": 540,
             "text": "ub",
             "start": 5.6000000000000005,
             "duration": 0.08,
-            "confidence": 0.9999996423721313
+            "confidence": 0.999989926815033
           },
           {
             "id": 603,
             "text": "lic",
             "start": 5.68,
             "duration": 0.16,
-            "confidence": 0.9999780058860779
+            "confidence": 0.9998474717140198
           },
           {
             "id": 29,
             "text": " d",
             "start": 5.84,
             "duration": 0.08,
-            "confidence": 0.9995962977409363
+            "confidence": 0.9978684782981873
           },
           {
             "id": 42,
             "text": "om",
             "start": 5.92,
             "duration": 0.08,
-            "confidence": 0.9981068968772888
+            "confidence": 0.9962367415428162
           },
           {
             "id": 169,
             "text": "ain",
             "start": 6.08,
             "duration": 0.08,
-            "confidence": 0.9431262016296387
+            "confidence": 0.928229808807373
           },
           {
             "id": 986,
             "text": ".",
             "start": 6.32,
             "duration": 0.24,
-            "confidence": 0.899491012096405
+            "confidence": 0.9044369459152222
           }
         ]
       }

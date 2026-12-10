@@ -8,7 +8,8 @@ parakeet-candle-rs is a spiritual successor to [parakeet-candle](https://github.
 
 - One shared encoder and a `Decoder` trait cover all model architectures.
 - The public API is a smaller, deliberate set of exports.
-- Golden-output parity tests compare results against parakeet-mlx.
+- The log-mel front end matches NeMo's, which trained the models. Tests compare it with NeMo's own output.
+- Golden-output parity tests compare the model's results against parakeet-mlx.
 - Streaming has fixes for a crash, timestamp errors, and chunk loops that never advanced.
 - The log-mel STFT uses realfft, and resampling uses Rubato's FFT resampler.
 

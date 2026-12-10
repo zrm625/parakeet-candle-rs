@@ -220,7 +220,7 @@ impl<'a> StreamingParakeet<'a> {
             let keep_mel = drop * subsampling + leftover_mel;
 
             // Re-encode the last `keep_mel` frames next time. Mel frame `t`
-            // of `full_audio` reads samples from `t * hop - n_fft / 2`, so
+            // of `full_audio` reads no samples before `t * hop - n_fft / 2`, so
             // keep enough whole hops before the first kept frame for it to
             // see real audio instead of padding, and skip those frames next
             // time. Whole hops keep the recomputed frames on the same sample

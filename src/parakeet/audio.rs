@@ -15,6 +15,9 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Duration, TimeBase, Timestamp};
 
 /// The spectrogram window applied to each frame, as NeMo names it.
+///
+/// NeMo builds every window with `periodic=False`, so these are the
+/// symmetric forms of torch's window functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Window {
@@ -23,11 +26,14 @@ enum Window {
     Hamming,
     Blackman,
     Bartlett,
-    /// Rectangular: no window.
+    /// Rectangular, as `torch.stft` uses without a window. NeMo 3.0.0
+    /// accepts this name, but its STFT then fails.
     None,
 }
 
-/// How log-mel features are normalized, as NeMo names it.
+/// How log-mel features are normalized, as NeMo names it. Both use the
+/// unbiased standard deviation plus `1e-5`, as NeMo's `normalize_batch`
+/// does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Normalize {
@@ -35,6 +41,78 @@ enum Normalize {
     PerFeature,
     /// Zero mean and unit variance over all bands and frames together.
     AllFeatures,
+}
+
+/// How NeMo keeps the log of a zero mel energy finite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LogZeroGuardType {
+    /// `ln(x + guard)`.
+    #[default]
+    Add,
+    /// `ln(max(x, guard))`.
+    Clamp,
+}
+
+/// NeMo's `log_zero_guard_value`: a number, or the name of a float32
+/// constant as torch's `finfo` spells it.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(untagged)]
+enum LogZeroGuardValue {
+    Number(f64),
+    Named(FloatConstant),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FloatConstant {
+    /// `torch.finfo(torch.float32).tiny`, the smallest normal float32.
+    Tiny,
+    /// `torch.finfo(torch.float32).eps`.
+    Eps,
+}
+
+impl Default for LogZeroGuardValue {
+    /// NeMo's default, `2**-24`.
+    fn default() -> Self {
+        Self::Number(2f64.powi(-24))
+    }
+}
+
+/// The validated log guard applied to each mel energy before the log.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LogGuard {
+    Add(f32),
+    Clamp(f32),
+}
+
+impl LogGuard {
+    fn new(kind: LogZeroGuardType, value: LogZeroGuardValue) -> std::result::Result<Self, String> {
+        let value = match value {
+            LogZeroGuardValue::Number(v) => {
+                let guard = v as f32;
+                if !(guard > 0.0 && guard.is_finite()) {
+                    return Err(format!(
+                        "log_zero_guard_value = {v} must be positive and finite in float32"
+                    ));
+                }
+                guard
+            }
+            LogZeroGuardValue::Named(FloatConstant::Tiny) => f32::MIN_POSITIVE,
+            LogZeroGuardValue::Named(FloatConstant::Eps) => f32::EPSILON,
+        };
+        Ok(match kind {
+            LogZeroGuardType::Add => Self::Add(value),
+            LogZeroGuardType::Clamp => Self::Clamp(value),
+        })
+    }
+
+    fn log(self, energy: f32) -> f32 {
+        match self {
+            Self::Add(guard) => (energy + guard).ln(),
+            Self::Clamp(guard) => energy.max(guard).ln(),
+        }
+    }
 }
 
 /// The preprocessor section of a NeMo config, as written.
@@ -47,12 +125,14 @@ struct RawPreprocessArgs {
     window: Window,
     features: usize,
     n_fft: usize,
-    #[serde(default)]
-    pad_to: usize,
     #[serde(default = "default_preemph")]
     preemph: Option<f64>,
     #[serde(default = "default_mag_power")]
     mag_power: f64,
+    #[serde(default)]
+    log_zero_guard_type: LogZeroGuardType,
+    #[serde(default)]
+    log_zero_guard_value: LogZeroGuardValue,
 }
 
 fn default_preemph() -> Option<f64> {
@@ -67,14 +147,14 @@ fn default_mag_power() -> f64 {
 /// section of a NeMo config.
 ///
 /// The only way to build one is to deserialize it, which rejects settings
-/// [`get_logmel`] can't honor: unknown `window` or `normalize` names, a
-/// window or hop shorter than one sample, a window longer than `n_fft`, and
-/// a non-zero `pad_to`. NeMo pads the spectrogram to a multiple of `pad_to`
-/// frames and masks the padding in the encoder; this crate's encoder has no
-/// such mask, so it can't reproduce that.
+/// [`get_logmel`] can't honor: unknown `window`, `normalize` or
+/// `log_zero_guard_type` names, a window or hop shorter than one sample, a
+/// window longer than `n_fft`, and a log guard that isn't positive.
 ///
-/// `dither` and `pad_value` are accepted and ignored. NeMo applies dither
-/// only in training, and `pad_value` only matters with `pad_to`.
+/// `dither`, `pad_to` and `pad_value` are accepted and ignored. NeMo applies
+/// dither only in training. `pad_to` pads the spectrogram with `pad_value`
+/// frames after its valid length, and NeMo's encoder masks every frame past
+/// that length, so they don't change a single utterance's output.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(try_from = "RawPreprocessArgs")]
 pub struct PreprocessArgs {
@@ -87,6 +167,7 @@ pub struct PreprocessArgs {
     hop_length: usize,
     preemph: Option<f64>,
     mag_power: f64,
+    log_guard: LogGuard,
 }
 
 /// Converts a config duration in seconds to whole samples, truncating as
@@ -131,12 +212,7 @@ impl TryFrom<RawPreprocessArgs> for PreprocessArgs {
         if raw.features == 0 {
             return Err("features must be > 0".to_string());
         }
-        if raw.pad_to != 0 {
-            return Err(format!(
-                "pad_to = {} is not supported; only 0 (no frame padding) is",
-                raw.pad_to
-            ));
-        }
+        let log_guard = LogGuard::new(raw.log_zero_guard_type, raw.log_zero_guard_value)?;
         Ok(Self {
             sample_rate: raw.sample_rate,
             normalize: raw.normalize,
@@ -147,6 +223,7 @@ impl TryFrom<RawPreprocessArgs> for PreprocessArgs {
             hop_length,
             preemph: raw.preemph,
             mag_power: raw.mag_power,
+            log_guard,
         })
     }
 }
@@ -734,60 +811,36 @@ fn mel_filterbank(sr: usize, n_fft: usize, n_mels: usize) -> Vec<f32> {
     filters
 }
 
+/// `len` samples of `kind`, as `torch.<kind>_window(len, periodic=False)`
+/// computes them for NeMo: in float32, in torch's order of operations, so
+/// that rounding matches too. Blackman's endpoints, for example, are
+/// -2.98e-8 rather than 0, which matters with a tiny log guard.
 fn window_values(kind: Window, len: usize) -> Vec<f32> {
-    // Every formula below divides by `len` or `len - 1`. torch gives a
-    // one-sample window of any kind the value 1.
+    // Every formula below divides by `len - 1`. torch gives a one-sample
+    // window of any kind the value 1.
     if len == 1 {
         return vec![1.0];
     }
+    let n = (len - 1) as f64;
+    let ramp = |scale: f64| (0..len).map(move |i| i as f32 * scale as f32);
+    let cosine = |alpha: f32, beta: f32| -> Vec<f32> {
+        ramp(2.0 * std::f64::consts::PI / n)
+            .map(|x| x.cos() * -beta + alpha)
+            .collect()
+    };
     match kind {
-        // Periodic form: 2π·i/N (matches torch.hann_window(periodic=True) / NeMo)
-        Window::Hann => (0..len)
-            .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / len as f32).cos())
+        Window::Hann => cosine(0.5, 0.5),
+        Window::Hamming => cosine(0.54, 0.46),
+        Window::Blackman => ramp(std::f64::consts::PI / n)
+            .map(|x| (x * 4.0).cos() * 0.08 - (x * 2.0).cos() * 0.5 + 0.42)
             .collect(),
-        Window::Hamming => (0..len)
-            .map(|i| 0.54 - 0.46 * (2.0 * std::f32::consts::PI * i as f32 / len as f32).cos())
-            .collect(),
-        Window::Blackman => (0..len)
-            .map(|i| {
-                0.42 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / len as f32).cos()
-                    + 0.08 * (4.0 * std::f32::consts::PI * i as f32 / len as f32).cos()
-            })
-            .collect(),
-        Window::Bartlett => (0..len)
-            .map(|i| {
-                let v = (i as f32 - (len as f32 - 1.0) / 2.0).abs();
-                1.0 - v / ((len as f32 - 1.0) / 2.0)
-            })
+        // torch reflects the second half as 2 - x.
+        Window::Bartlett => ramp(2.0 / n)
+            .enumerate()
+            .map(|(i, x)| if i > (len - 1) / 2 { 2.0 - x } else { x })
             .collect(),
         Window::None => vec![1.0; len],
     }
-}
-
-fn reflect_pad(samples: &[f32], pad: usize) -> Vec<f32> {
-    if samples.is_empty() || pad == 0 {
-        return samples.to_vec();
-    }
-    if samples.len() < 2 {
-        let mut out = Vec::with_capacity(samples.len() + 2 * pad);
-        out.extend(std::iter::repeat_n(samples[0], pad));
-        out.extend_from_slice(samples);
-        out.extend(std::iter::repeat_n(samples[0], pad));
-        return out;
-    }
-    let mut out = Vec::with_capacity(samples.len() + 2 * pad);
-    let prefix = samples[1..=pad.min(samples.len() - 1)]
-        .iter()
-        .rev()
-        .cloned();
-    let suffix = samples[samples.len().saturating_sub(pad + 1)..samples.len() - 1]
-        .iter()
-        .rev()
-        .cloned();
-    out.extend(prefix);
-    out.extend_from_slice(samples);
-    out.extend(suffix);
-    out
 }
 
 /// Magnitude of one FFT bin raised to `power`. The `power == 2` case skips the
@@ -802,36 +855,66 @@ fn spectral_magnitude(bin: Complex<f32>, power: f64) -> f32 {
     }
 }
 
-/// Computes NeMo-style log-mel features for mono `samples` at
-/// `args.sample_rate()`, shaped `(1, frames, features)`.
-///
-/// Empty input gives zero frames.
-pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Result<Tensor> {
-    let mut audio = samples.to_vec();
-    if let Some(preemph) = args.preemph
-        && audio.len() > 1
-    {
-        let mut emphasized = Vec::with_capacity(audio.len());
-        emphasized.push(audio[0]);
-        for i in 1..audio.len() {
-            emphasized.push(audio[i] - preemph as f32 * audio[i - 1]);
-        }
-        audio = emphasized;
-    }
+/// Mean and unbiased standard deviation of `values`, as NeMo's
+/// `normalize_batch` computes them. A single value has a standard deviation
+/// of 0, where NeMo's `per_feature` also replaces torch's NaN with 0.
+fn mean_and_std(values: impl Iterator<Item = f32> + Clone) -> (f32, f32) {
+    let (count, sum) = values
+        .clone()
+        .fold((0usize, 0f64), |(n, s), v| (n + 1, s + v as f64));
+    let mean = sum / count.max(1) as f64;
+    let sq: f64 = values.map(|v| (v as f64 - mean).powi(2)).sum();
+    let std = if count > 1 {
+        (sq / (count - 1) as f64).sqrt()
+    } else {
+        0.0
+    };
+    (mean as f32, std as f32)
+}
 
+/// Computes log-mel features for mono `samples` at `args.sample_rate()`,
+/// shaped `(1, frames, features)`, as NeMo's
+/// `AudioToMelSpectrogramPreprocessor` does in evaluation mode.
+///
+/// That is: pre-emphasis; a centred STFT with `n_fft / 2` zeros of padding
+/// on each side and the window centred in each `n_fft` frame; the magnitude
+/// raised to `mag_power`; Slaney mel filters; the guarded log; and
+/// normalization over the valid frames.
+///
+/// The result has NeMo's valid length, `(len + 2 * (n_fft / 2) - n_fft) /
+/// hop` frames, which is `len / hop` for the usual even `n_fft`. NeMo's
+/// STFT has one more frame; it fills that frame with `pad_value` and its
+/// encoder masks it, so it is left out here. Input shorter than one hop
+/// gives zero frames.
+///
+/// One intended difference: a constant band normalizes to exactly 0. Such a
+/// band comes from digital silence, or from a mel filter that covers no FFT
+/// bin. NeMo's float32 mean of a constant row is off by a rounding error,
+/// which its `1e-5` guard then scales up: about -0.16 for one second of
+/// silence and -0.28 for two. That value depends on the length and on
+/// torch's summation order, so it is not reproduced.
+pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Result<Tensor> {
     let win_length = args.win_length;
     let hop_length = args.hop_length;
     let n_fft = args.n_fft;
-
-    let window = window_values(args.window, win_length);
     let pad = n_fft / 2;
-    let padded = reflect_pad(&audio, pad);
 
-    let frame_count = if padded.len() < win_length {
-        0
-    } else {
-        (padded.len() - win_length) / hop_length + 1
-    };
+    // torch.stft(center=True, pad_mode="constant") pads with zeros.
+    let mut padded = vec![0f32; samples.len() + 2 * pad];
+    let audio = &mut padded[pad..pad + samples.len()];
+    audio.copy_from_slice(samples);
+    if let Some(preemph) = args.preemph {
+        let preemph = preemph as f32;
+        for i in (1..audio.len()).rev() {
+            audio[i] -= preemph * audio[i - 1];
+        }
+    }
+
+    let frame_count = (padded.len().saturating_sub(n_fft)) / hop_length;
+
+    // torch.stft centres a window shorter than `n_fft` in the frame.
+    let window = window_values(args.window, win_length);
+    let window_offset = (n_fft - win_length) / 2;
 
     let n_fft_bins = n_fft / 2 + 1;
     let filters = mel_filterbank(args.sample_rate, n_fft, args.features);
@@ -844,12 +927,16 @@ pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Re
 
     let mut mel = vec![0f32; args.features * frame_count];
     for frame in 0..frame_count {
-        let start = frame * hop_length;
+        let start = frame * hop_length + window_offset;
         let slice = &padded[start..start + win_length];
-        for ((dst, &v), &w) in frame_buf.iter_mut().zip(slice).zip(&window) {
+        frame_buf.fill(0.0);
+        for ((dst, &v), &w) in frame_buf[window_offset..]
+            .iter_mut()
+            .zip(slice)
+            .zip(&window)
+        {
             *dst = v * w;
         }
-        frame_buf[win_length..].fill(0.0);
 
         fft.process_with_scratch(&mut frame_buf, &mut spectrum, &mut scratch)
             .map_err(candle::Error::wrap)?;
@@ -860,30 +947,25 @@ pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Re
         for mel_idx in 0..args.features {
             let filter = &filters[mel_idx * n_fft_bins..(mel_idx + 1) * n_fft_bins];
             let sum: f32 = filter.iter().zip(&mags).map(|(f, m)| f * m).sum();
-            mel[mel_idx * frame_count + frame] = (sum + 1e-5).ln();
+            mel[mel_idx * frame_count + frame] = args.log_guard.log(sum);
         }
     }
 
+    // NeMo adds this to the standard deviation so it is never zero.
+    const STD_GUARD: f32 = 1e-5;
     match args.normalize {
         Normalize::PerFeature => {
-            for mel_idx in 0..args.features {
-                let offset = mel_idx * frame_count;
-                let slice = &mel[offset..offset + frame_count];
-                let mean = slice.iter().sum::<f32>() / frame_count.max(1) as f32;
-                let var = slice.iter().map(|v| (v - mean).powi(2)).sum::<f32>()
-                    / frame_count.max(1) as f32;
-                let std = var.sqrt();
-                for v in &mut mel[offset..offset + frame_count] {
-                    *v = (*v - mean) / (std + 1e-5);
+            for band in mel.chunks_mut(frame_count.max(1)) {
+                let (mean, std) = mean_and_std(band.iter().copied());
+                for v in band {
+                    *v = (*v - mean) / (std + STD_GUARD);
                 }
             }
         }
         Normalize::AllFeatures => {
-            let mean = mel.iter().sum::<f32>() / mel.len().max(1) as f32;
-            let var = mel.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / mel.len().max(1) as f32;
-            let std = var.sqrt();
+            let (mean, std) = mean_and_std(mel.iter().copied());
             for v in &mut mel {
-                *v = (*v - mean) / (std + 1e-5);
+                *v = (*v - mean) / (std + STD_GUARD);
             }
         }
     }
@@ -997,34 +1079,67 @@ mod tests {
         }
     }
 
+    /// `torch.<kind>_window(n, periodic=False)`, as NeMo builds them, for an
+    /// odd and an even length.
     #[test]
-    fn reflect_pad_basic() {
-        let samples = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let padded = reflect_pad(&samples, 2);
-        assert_eq!(padded[0], 3.0);
-        assert_eq!(padded[1], 2.0);
-        assert_eq!(&padded[2..7], &[1.0, 2.0, 3.0, 4.0, 5.0]);
-        assert_eq!(padded[7], 4.0);
-        assert_eq!(padded[8], 3.0);
-    }
-
-    #[test]
-    fn reflect_pad_empty() {
-        let padded = reflect_pad(&[], 5);
-        assert!(padded.is_empty());
-    }
-
-    #[test]
-    fn reflect_pad_single_element() {
-        let padded = reflect_pad(&[42.0], 3);
-        assert_eq!(padded, vec![42.0; 7]);
-    }
-
-    #[test]
-    fn window_hann_endpoints() {
-        let w = window_values(Window::Hann, 8);
-        assert_eq!(w.len(), 8);
-        assert!(w[0].abs() < 1e-6, "hann[0] should be ~0");
+    fn windows_match_torch_symmetric() {
+        let expected: [(Window, [&[f32]; 2]); 4] = [
+            (
+                Window::Hann,
+                [
+                    &[0.0, 0.25, 0.75, 1.0, 0.7499999, 0.2500001, 0.0],
+                    &[
+                        0.0, 0.1882551, 0.6112605, 0.9504845, 0.9504844, 0.6112605, 0.188255, 0.0,
+                    ],
+                ],
+            ),
+            (
+                Window::Hamming,
+                [
+                    &[0.08, 0.31, 0.77, 1.0, 0.77, 0.3100001, 0.08],
+                    &[
+                        0.08, 0.2531947, 0.6423597, 0.9544457, 0.9544457, 0.6423597, 0.2531946,
+                        0.08,
+                    ],
+                ],
+            ),
+            (
+                Window::Blackman,
+                [
+                    &[-2.98e-8, 0.13, 0.63, 1.0, 0.6299999, 0.13, -2.98e-8],
+                    &[
+                        -2.98e-8, 0.0904534, 0.4591829, 0.9203637, 0.9203636, 0.459183, 0.0904533,
+                        -2.98e-8,
+                    ],
+                ],
+            ),
+            (
+                Window::Bartlett,
+                [
+                    &[0.0, 0.3333333, 0.6666667, 1.0, 0.6666666, 0.3333333, 0.0],
+                    &[
+                        0.0, 0.2857143, 0.5714286, 0.8571429, 0.8571428, 0.5714285, 0.2857142, 0.0,
+                    ],
+                ],
+            ),
+        ];
+        // Rounding near zero matters with a tiny log guard: torch's float32
+        // Blackman endpoints are 0.08 - 0.5 + 0.42 = -2.9802322e-8, not 0.
+        let blackman = window_values(Window::Blackman, 400);
+        assert_eq!((blackman[0], blackman[399]), (-2.9802322e-8, -2.9802322e-8));
+        for (kind, lengths) in expected {
+            for want in lengths {
+                let got = window_values(kind, want.len());
+                assert_eq!(got.len(), want.len());
+                for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= 1e-6,
+                        "{kind:?}({}) [{i}]: {g} vs {w}",
+                        want.len()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1159,29 +1274,89 @@ mod tests {
         assert_rejected("window_stride", 2e15.into(), "window_stride");
     }
 
+    /// `pad_to` only adds frames that NeMo's encoder masks, so any value is
+    /// accepted, including NeMo's `"max"`.
     #[test]
-    fn preprocess_args_rejects_pad_to() {
-        assert_rejected("pad_to", 16.into(), "pad_to");
+    fn preprocess_args_accepts_pad_to() {
+        for pad_to in [16.into(), "max".into()] {
+            parse_with("pad_to", pad_to).unwrap();
+        }
     }
 
-    /// `dither` and `pad_value` are optional and ignored, as in
+    /// `dither`, `pad_to` and `pad_value` are optional and ignored, as in
     /// parakeet-tdt_ctc-110m's config, which omits `pad_value`.
     #[test]
-    fn preprocess_args_ignores_dither_and_pad_value() {
+    fn preprocess_args_ignores_dither_and_padding() {
         let mut json = preprocessor_json();
         let map = json.as_object_mut().unwrap();
         map.remove("dither");
+        map.remove("pad_to");
         map.remove("pad_value");
         let _: PreprocessArgs = serde_json::from_value(json).unwrap();
     }
 
     #[test]
+    fn preprocess_args_log_guard() {
+        let guard = |key: &str, value: serde_json::Value| parse_with(key, value).unwrap().log_guard;
+        let default: PreprocessArgs = serde_json::from_value(preprocessor_json()).unwrap();
+        assert_eq!(default.log_guard, LogGuard::Add(2f32.powi(-24)));
+        assert_eq!(
+            guard("log_zero_guard_type", "clamp".into()),
+            LogGuard::Clamp(2f32.powi(-24))
+        );
+        assert_eq!(
+            guard("log_zero_guard_value", 1e-3.into()),
+            LogGuard::Add(1e-3)
+        );
+        assert_eq!(
+            guard("log_zero_guard_value", "tiny".into()),
+            LogGuard::Add(f32::MIN_POSITIVE)
+        );
+        assert_eq!(
+            guard("log_zero_guard_value", "eps".into()),
+            LogGuard::Add(f32::EPSILON)
+        );
+    }
+
+    #[test]
+    fn preprocess_args_rejects_bad_log_guard() {
+        assert_rejected("log_zero_guard_type", "floor".into(), "unknown variant");
+        assert_rejected("log_zero_guard_value", 0.0.into(), "log_zero_guard_value");
+        assert_rejected(
+            "log_zero_guard_value",
+            (-1.0).into(),
+            "log_zero_guard_value",
+        );
+        // Positive in f64 but zero in float32.
+        assert_rejected("log_zero_guard_value", 1e-50.into(), "log_zero_guard_value");
+        assert_rejected("log_zero_guard_value", "huge".into(), "LogZeroGuardValue");
+    }
+
+    #[test]
     fn get_logmel_produces_correct_shape() {
         let args: PreprocessArgs = serde_json::from_value(preprocessor_json()).unwrap();
-        let audio = vec![0.0f32; 16000];
-        let mel = get_logmel(&audio, &args, &Device::Cpu).unwrap();
-        // One frame per hop, plus one: centered frames on 16,000 samples.
-        assert_eq!(mel.dims3().unwrap(), (1, 101, 80));
+        // NeMo's valid length: one frame per whole hop. Its STFT's extra
+        // frame is masked.
+        for (samples, frames) in [(16000, 100), (16159, 100), (160, 1), (159, 0)] {
+            let mel = get_logmel(&vec![0.0f32; samples], &args, &Device::Cpu).unwrap();
+            assert_eq!(mel.dims3().unwrap(), (1, frames, 80), "{samples} samples");
+        }
+    }
+
+    /// A constant band has zero variance and normalizes to exactly 0, where
+    /// NeMo gives a length-dependent float32 rounding artifact.
+    #[test]
+    fn get_logmel_constant_bands_are_zero() {
+        let args: PreprocessArgs = serde_json::from_value(preprocessor_json()).unwrap();
+        for normalize in [Normalize::PerFeature, Normalize::AllFeatures] {
+            let args = PreprocessArgs {
+                normalize,
+                ..args.clone()
+            };
+            let mel = get_logmel(&vec![0.0f32; 32000], &args, &Device::Cpu).unwrap();
+            let values = mel.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert!(values.iter().all(|&v| v == 0.0), "{normalize:?}");
+        }
     }
 
     #[test]
