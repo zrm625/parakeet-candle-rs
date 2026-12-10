@@ -21,6 +21,14 @@ pub struct StreamingConfig {
     pub right_context: usize,
     /// Lookahead steps. The last `right_context * depth` frames of each
     /// window are decoded as a draft and re-decoded when more audio arrives.
+    ///
+    /// The same number of frames before the draft are encoded again by the
+    /// next window too, as context only, before the cache keeps them. A
+    /// frame's cached keys and values then come from a window with at least
+    /// `2 * right_context * depth` frames after it instead of
+    /// `right_context * depth`. The models are trained on whole utterances,
+    /// and caching frames encoded with less right context than that loses
+    /// most of the words of some utterances.
     pub depth: usize,
     pub attention: StreamingAttention,
 }
@@ -61,8 +69,15 @@ pub struct StreamingParakeet<'a> {
     draft_tokens: Vec<AlignedToken>,
     /// Encoder frames already decoded into `finalized_tokens`.
     committed_frames: usize,
+    /// The first encoder frame of the next window: the cache holds the
+    /// frames before it.
+    window_start: usize,
     /// Encoder frames at the end of each window that are only drafted.
     lookahead: usize,
+    /// Encoder frames at the end of each window that the next window
+    /// encodes again: the lookahead and as many finalized frames before it.
+    /// The cache's drop size, which keeps it out of the cache.
+    reencoded: usize,
     attention_override: Option<LocalContext>,
     decoding_config: DecodingConfig,
 }
@@ -89,8 +104,13 @@ impl<'a> StreamingParakeet<'a> {
             }),
             StreamingAttention::ModelDefault => None,
         };
+        // The next window encodes the lookahead again, and as many finalized
+        // frames before it; the cache leaves both out.
+        let reencoded = lookahead.checked_mul(2).ok_or_else(|| {
+            candle::Error::Msg(format!("streaming lookahead {lookahead} overflows"))
+        })?;
         let cache = (0..model.encoder.num_layers())
-            .map(|_| RotatingConformerCache::new(config.left_context, lookahead))
+            .map(|_| RotatingConformerCache::new(config.left_context, reencoded))
             .collect();
         Ok(Self {
             model,
@@ -103,7 +123,9 @@ impl<'a> StreamingParakeet<'a> {
             finalized_tokens: Vec::new(),
             draft_tokens: Vec::new(),
             committed_frames: 0,
+            window_start: 0,
             lookahead,
+            reencoded,
             attention_override,
             decoding_config,
         })
@@ -212,12 +234,17 @@ impl<'a> StreamingParakeet<'a> {
             return Ok(());
         }
 
-        let drop = if flush {
-            0
-        } else {
-            let drop = self.lookahead.min(length);
+        let frames = WindowFrames::plan(
+            self.window_start,
+            self.committed_frames,
+            length,
+            self.lookahead,
+            self.reencoded,
+            pending,
+        );
+        if !flush {
             let leftover_mel = total_mel - length * subsampling;
-            let keep_mel = drop * subsampling + leftover_mel;
+            let keep_mel = (frames.end - frames.next_start) * subsampling + leftover_mel;
 
             // Re-encode the last `keep_mel` frames next time. Mel frame `t`
             // of `full_audio` reads no samples before `t * hop - n_fft / 2`, so
@@ -229,15 +256,16 @@ impl<'a> StreamingParakeet<'a> {
             let start_frame = first_kept.saturating_sub((pre.n_fft() / 2).div_ceil(hop));
             self.audio_carryover = full_audio[start_frame * hop..].to_vec();
             self.carryover_skip = first_kept - start_frame;
-            drop
-        };
+            self.window_start = frames.next_start;
+        }
 
-        let finalized_length = length - drop;
-        let draft_length = features.dims3()?.1 - finalized_length;
+        let finalized_length = frames.draft - frames.committed;
         let decoder = self.model.decoder.as_ref();
         let config = &self.decoding_config;
-        let finalized_features = features.narrow(1, 0, finalized_length)?;
-        let draft_features = features.narrow(1, finalized_length, draft_length)?;
+        let finalized_features =
+            features.narrow(1, frames.committed - frames.start, finalized_length)?;
+        let draft_features =
+            features.narrow(1, frames.draft - frames.start, frames.end - frames.draft)?;
         // The draft ends the utterance as far as it is known, so it holds
         // any token the decoder keeps open after the finalized frames.
         let (mut finalized, mut draft) = if flush {
@@ -270,6 +298,58 @@ impl<'a> StreamingParakeet<'a> {
     }
 }
 
+/// The encoder frames of one streaming window, as frame indices from the
+/// start of the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowFrames {
+    /// The first frame the window encodes. Frames from here to `committed`
+    /// were decoded as final by earlier windows and are encoded again only
+    /// as context.
+    start: usize,
+    /// The first frame this window decodes. Frames from here to `draft` are
+    /// final.
+    committed: usize,
+    /// The first frame decoded as a draft. Frames from here to `end` are
+    /// decoded again by the next window.
+    draft: usize,
+    /// The end of the window.
+    end: usize,
+    /// The first frame of the next window. The cache keeps the frames
+    /// before it, so this must match the drop size of the cache.
+    next_start: usize,
+}
+
+impl WindowFrames {
+    /// Plans a window of `length` frames that starts at `start` when frames
+    /// before `committed` are final. Unless the stream ends, the last
+    /// `lookahead` frames are a draft, and the next window encodes the last
+    /// `reencoded` frames again.
+    fn plan(
+        start: usize,
+        committed: usize,
+        length: usize,
+        lookahead: usize,
+        reencoded: usize,
+        pending: Pending,
+    ) -> Self {
+        let end = start + length;
+        let (draft, next_start) = match pending {
+            Pending::Flush => (end, end),
+            Pending::KeepLookahead => (
+                end.saturating_sub(lookahead).max(committed),
+                end.saturating_sub(reencoded).max(start),
+            ),
+        };
+        Self {
+            start,
+            committed,
+            draft,
+            end,
+            next_start,
+        }
+    }
+}
+
 /// What [`StreamingParakeet::decode_pending`] does with the end of the
 /// buffered audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,5 +364,48 @@ enum Pending {
 fn shift_tokens(tokens: &mut [AlignedToken], secs: f64) {
     for token in tokens {
         token.shift(secs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The next window starts `reencoded` frames before the end, so frames
+    /// committed by this window are encoded again with more audio after
+    /// them before the cache keeps them.
+    #[test]
+    fn next_window_encodes_finalized_frames_again() {
+        // Frames 10..26 were final before; 26..32 become final; 32..48 are
+        // the draft. The next window starts at 16, not at the draft.
+        let frames = WindowFrames::plan(10, 26, 38, 16, 32, Pending::KeepLookahead);
+        assert_eq!(
+            frames,
+            WindowFrames {
+                start: 10,
+                committed: 26,
+                draft: 32,
+                end: 48,
+                next_start: 16,
+            }
+        );
+    }
+
+    #[test]
+    fn short_windows_keep_their_start_and_commit_nothing() {
+        // At the start of a stream, before a window is longer than the
+        // lookahead, nothing is final and the next window starts at 0.
+        let frames = WindowFrames::plan(0, 0, 6, 16, 32, Pending::KeepLookahead);
+        assert_eq!((frames.draft, frames.next_start), (0, 0));
+        // Once frames are final, a window that ends inside the lookahead of
+        // the last one commits nothing more.
+        let frames = WindowFrames::plan(10, 26, 20, 16, 32, Pending::KeepLookahead);
+        assert_eq!((frames.draft, frames.next_start), (26, 10));
+    }
+
+    #[test]
+    fn flush_finalizes_the_whole_window() {
+        let frames = WindowFrames::plan(10, 26, 38, 16, 32, Pending::Flush);
+        assert_eq!((frames.draft, frames.end, frames.next_start), (48, 48, 48));
     }
 }

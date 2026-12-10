@@ -417,11 +417,31 @@ fn transcribe_file_matches_reference() {
 
 /// Streams the clip through `StreamingParakeet` with the settings of one
 /// recorded parakeet-mlx run, in chunks of `chunk_seconds`.
+/// One streaming configuration to check, with parakeet-mlx's transcript
+/// when the fixtures have one.
+struct StreamCase<'a> {
+    context_size: (usize, usize),
+    depth: usize,
+    chunk_seconds: f64,
+    mlx: Option<&'a TranscriptRef>,
+}
+
+impl<'a> From<&'a StreamingRef> for StreamCase<'a> {
+    fn from(s: &'a StreamingRef) -> Self {
+        Self {
+            context_size: s.context_size,
+            depth: s.depth,
+            chunk_seconds: s.chunk_seconds,
+            mlx: Some(&s.transcript),
+        }
+    }
+}
+
 fn stream_clip(
     model: &ParakeetModel,
     audio: &[f32],
     sample_rate: usize,
-    s: &StreamingRef,
+    s: &StreamCase,
 ) -> candle::Result<AlignedResult> {
     let chunk = (s.chunk_seconds * sample_rate as f64) as usize;
     let config = StreamingConfig {
@@ -453,21 +473,17 @@ enum StreamExpect {
     /// mel: the offline tokens, with the same timing.
     Offline,
     /// Frames are committed, so the encoder sees only `left`/`right` frames
-    /// of context and each chunk's mel is normalised over a partial window.
-    /// These features keep the first sentence but lose the second: decoding
-    /// the streamed features in one pass, with no windows at all, gives
-    /// only "This is a LibriVox recording." parakeet-mlx loses half of
-    /// the second sentence too (6/13 word edits). The stream must reproduce the
-    /// offline first sentence exactly, and make at most one word edit more
-    /// than the first sentence alone does against the whole transcript.
+    /// of context, the draft frames see at most `right * depth` frames
+    /// after them, and each chunk's mel is normalised over a partial
+    /// window. The stream may make at most this many word edits against
+    /// the offline transcript. Token times may differ, because the
+    /// features differ.
     ///
-    /// The budget is not relative to parakeet-mlx here. parakeet-mlx
-    /// restarts TDT decoding at frame 0 of every window, dropping the rest
-    /// of the last duration, and that extra decode position per window
-    /// recovers some words from these features. This crate carries the
-    /// duration across windows, as unsplit decoding does, so it decodes
-    /// the features as they are.
-    FirstSentence,
+    /// Before each window encoded the frames it commits again before
+    /// caching them (see `StreamingConfig::depth`), the (128, 16) and
+    /// (64, 16) contexts lost the second sentence (9/13 word edits).
+    /// parakeet-mlx makes 3/13 with both.
+    WordEdits(usize),
 }
 
 /// Streams the clip for one configuration, prints the result next to the
@@ -477,7 +493,7 @@ fn check_streaming(
     model: &ParakeetModel,
     reference: &Reference,
     audio: &[f32],
-    s: &StreamingRef,
+    s: &StreamCase,
     expect: StreamExpect,
 ) -> Option<String> {
     let offline = &reference.greedy_full_precision_mel;
@@ -486,13 +502,15 @@ fn check_streaming(
         "context={:?} depth={} chunk={}s",
         s.context_size, s.depth, s.chunk_seconds
     );
-    let mlx_edits = word_edits(&offline.text, &s.transcript.text);
     eprintln!("{label}");
     eprintln!("  offline    : {:?}", offline.text);
-    eprintln!(
-        "  mlx stream : {:?} ({mlx_edits}/{words} word edits)",
-        s.transcript.text
-    );
+    if let Some(mlx) = s.mlx {
+        let mlx_edits = word_edits(&offline.text, &mlx.text);
+        eprintln!(
+            "  mlx stream : {:?} ({mlx_edits}/{words} word edits)",
+            mlx.text
+        );
+    }
 
     let result = match stream_clip(model, audio, reference.audio.sample_rate, s) {
         Ok(result) => result,
@@ -529,27 +547,10 @@ fn check_streaming(
                 ));
             }
         }
-        StreamExpect::FirstSentence => {
-            let first = offline
-                .tokens
-                .iter()
-                .position(|t| t.text == ".")
-                .expect("offline transcript has a full stop");
-            let expected: Vec<usize> = offline.tokens[..=first].iter().map(|t| t.id).collect();
-            let actual: Vec<usize> = tokens.iter().take(first + 1).map(|t| t.id()).collect();
-            if actual != expected {
-                return Some(format!(
-                    "{label}: first sentence differs from the offline transcript"
-                ));
-            }
-            let first_sentence: String = offline.tokens[..=first]
-                .iter()
-                .map(|t| t.text.as_str())
-                .collect();
-            let budget = word_edits(&offline.text, &first_sentence) + 1;
+        StreamExpect::WordEdits(budget) => {
             if rust_edits > budget {
                 return Some(format!(
-                    "{label}: Rust {rust_edits} word edits, budget {budget}"
+                    "{label}: {rust_edits} word edits against the offline transcript, budget {budget}"
                 ));
             }
         }
@@ -574,14 +575,17 @@ fn check_streaming(
     None
 }
 
-/// Streams the clip in 0.5 s chunks with three contexts (in encoder frames;
+/// Streams the clip in 0.5 s chunks with four contexts (in encoder frames;
 /// the clip is 88 frames):
 ///
 /// - (256, 256), the parakeet-mlx default. Every frame stays in the draft
 ///   region, so each chunk re-encodes the clip so far.
 /// - (128, 16). Frames older than 16 are committed, which exercises the
 ///   KV and conv caches and the decoder state across chunks.
-/// - (64, 16). The rotating KV cache fills and wraps partway through.
+/// - (64, 16). Each window encodes its last 32 frames again in the next
+///   window, so the cache holds at most 56 frames and never fills.
+/// - (24, 16), which has no parakeet-mlx fixture. The rotating KV cache
+///   fills and wraps partway through.
 ///
 /// See [`StreamExpect`] for what each must reproduce.
 #[test]
@@ -590,21 +594,22 @@ fn streaming_close_to_offline() {
     let reference = reference();
     let audio = clip(&reference);
     let model = load_model(&reference);
+    let fixture = |context| StreamCase::from(streaming_config(&reference, context));
+    // parakeet-mlx has no fixture for this one.
+    let wrapping = StreamCase {
+        context_size: (24, 16),
+        mlx: None,
+        ..fixture((64, 16))
+    };
     let failures: Vec<String> = [
-        ((256, 256), StreamExpect::Offline),
-        ((128, 16), StreamExpect::FirstSentence),
-        ((64, 16), StreamExpect::FirstSentence),
+        (fixture((256, 256)), StreamExpect::Offline),
+        (fixture((128, 16)), StreamExpect::WordEdits(0)),
+        (fixture((64, 16)), StreamExpect::WordEdits(0)),
+        // "Librivox" for "LibriVox": 24 frames is a short attention window.
+        (wrapping, StreamExpect::WordEdits(1)),
     ]
     .into_iter()
-    .filter_map(|(context, expect)| {
-        check_streaming(
-            &model,
-            &reference,
-            &audio,
-            streaming_config(&reference, context),
-            expect,
-        )
-    })
+    .filter_map(|(case, expect)| check_streaming(&model, &reference, &audio, &case, expect))
     .collect();
 
     // Streaming never modifies the model, so offline decoding after streaming
