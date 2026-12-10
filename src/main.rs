@@ -7,6 +7,7 @@ extern crate intel_mkl_src;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -14,8 +15,7 @@ use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
 use parakeet_candle_rs::parakeet::{
     AlignedResult, AlignedSentence, AlignedToken, Architecture, Beam, ChunkProgress, Chunking,
-    Decoding, DecodingConfig, Greedy, ParakeetModel, from_config_value, get_logmel, load_audio,
-    parse_config,
+    Decoding, DecodingConfig, Greedy, from_config_value, parse_config,
 };
 
 use candle::utils::{cuda_is_available, metal_is_available};
@@ -105,11 +105,11 @@ fn parse_beam(s: &str) -> Result<Beam, String> {
 
 /// Rejects beam search for a model that would silently decode greedily.
 fn validate_beam(architecture: Architecture, beam: Option<&Beam>) -> Result<(), String> {
-    match (architecture, beam) {
-        (Architecture::Tdt | Architecture::TdtCtc, _) | (_, None) => Ok(()),
-        (architecture, Some(_)) => Err(format!(
+    match beam {
+        Some(_) if !architecture.supports_beam() => Err(format!(
             "--beam-size needs a TDT or TDT-CTC model, but the model is {architecture:?}"
         )),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -164,27 +164,72 @@ where
     Ok((args, mode))
 }
 
-/// Prints this crate's log records to stderr, timed from `start`.
+/// Where `--debug` lines go, each one timed from `start` when it is logged.
+///
+/// While [`hold_during`](Self::hold_during) runs, lines wait in memory
+/// instead, so that they don't split a transcript that `--stream` prints to
+/// the same terminal.
+struct DebugOutput {
+    start: Instant,
+    sink: Mutex<DebugSink>,
+}
+
+struct DebugSink {
+    out: Box<dyn std::io::Write + Send>,
+    /// Lines logged while held, in order.
+    held: Option<Vec<String>>,
+}
+
+impl DebugOutput {
+    fn new(start: Instant, out: Box<dyn std::io::Write + Send>) -> Self {
+        Self {
+            start,
+            sink: Mutex::new(DebugSink { out, held: None }),
+        }
+    }
+
+    fn sink(&self) -> std::sync::MutexGuard<'_, DebugSink> {
+        // A panic while writing a debug line leaves nothing half-updated.
+        self.sink.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn line(&self, message: std::fmt::Arguments<'_>) {
+        let line = format!("[{:>6.3}s] {message}", self.start.elapsed().as_secs_f64());
+        let mut sink = self.sink();
+        match &mut sink.held {
+            Some(held) => held.push(line),
+            // Debug output is best effort, like `eprintln!` without the panic.
+            None => _ = writeln!(sink.out, "{line}"),
+        }
+    }
+
+    /// Runs `f`, holding every line logged meanwhile until it returns.
+    fn hold_during<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.sink().held.get_or_insert_with(Vec::new);
+        let result = f();
+        let mut sink = self.sink();
+        for line in sink.held.take().unwrap_or_default() {
+            _ = writeln!(sink.out, "{line}");
+        }
+        result
+    }
+}
+
+/// Writes this crate's log records to a [`DebugOutput`].
 ///
 /// The library logs decoder internals through the `log` crate; `--debug`
 /// installs this logger so that they stay visible. Records from
 /// dependencies such as `hf-hub` are dropped.
-struct StderrLogger {
-    start: Instant,
-}
+struct DebugLogger(Arc<DebugOutput>);
 
-impl log::Log for StderrLogger {
+impl log::Log for DebugLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.target().starts_with(env!("CARGO_CRATE_NAME"))
     }
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            eprintln!(
-                "[{:>6.3}s] {}",
-                self.start.elapsed().as_secs_f64(),
-                record.args()
-            );
+            self.0.line(*record.args());
         }
     }
 
@@ -260,25 +305,6 @@ fn hub_load_safetensors(
         .collect()
 }
 
-fn print_debug_features(model: &ParakeetModel, input: &Path) -> Result<()> {
-    let pre = model.preprocessor_config().clone();
-    let audio = load_audio(input, pre.sample_rate())?;
-    let audio_secs = audio.len() as f64 / pre.sample_rate() as f64;
-    eprintln!(
-        "debug: audio_len={} samples secs={audio_secs:.2} sr={}",
-        audio.len(),
-        pre.sample_rate()
-    );
-    let mel = get_logmel(&audio, &pre, model.device())?;
-    let (mb, mt, mf) = mel.dims3()?;
-    eprintln!("debug: mel dims=({mb},{mt},{mf})");
-    let (features, lengths) = model.encode(&mel)?;
-    let (fb, ft, ff) = features.dims3()?;
-    let lengths_vec = lengths.to_vec1::<i64>()?;
-    eprintln!("debug: features dims=({fb},{ft},{ff}) lengths={lengths_vec:?}");
-    Ok(())
-}
-
 fn print_timestamps(result: &AlignedResult) {
     for sentence in result.sentences() {
         println!(
@@ -343,14 +369,9 @@ fn print_output(args: &Args, selected_device: &Device, result: &AlignedResult) -
 }
 
 macro_rules! debug_log {
-    ($start:expr, $($arg:tt)*) => {{
-        let elapsed = $start.elapsed();
-        eprintln!(
-            "[{:>6.3}s] {}",
-            elapsed.as_secs_f64(),
-            format!($($arg)*)
-        );
-    }};
+    ($debug:expr, $($arg:tt)*) => {
+        $debug.line(format_args!($($arg)*))
+    };
 }
 
 /// Prints `--stream` text as tokens become stable, then a newline if any
@@ -373,15 +394,18 @@ fn print_progressive(
 
 fn main() -> Result<()> {
     let (args, mode) = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
-    let t0 = Instant::now();
+    let debug = Arc::new(DebugOutput::new(
+        Instant::now(),
+        Box::new(std::io::stderr()),
+    ));
     if args.debug {
-        log::set_boxed_logger(Box::new(StderrLogger { start: t0 }))?;
+        log::set_boxed_logger(Box::new(DebugLogger(debug.clone())))?;
         log::set_max_level(log::LevelFilter::Trace);
     }
 
     let device = device(args.cpu)?;
     if args.debug {
-        debug_log!(t0, "device={device:?}");
+        debug_log!(debug, "device={device:?}");
     }
 
     let api = HFClientSync::new()?;
@@ -389,16 +413,16 @@ fn main() -> Result<()> {
     let repo = api.model(owner, name);
 
     if args.debug {
-        debug_log!(t0, "fetching config from {}", args.model_id);
+        debug_log!(debug, "fetching config from {}", args.model_id);
     }
     let config_path = hub_file(&repo, "config.json").context("loading config.json")?;
     if args.debug {
-        debug_log!(t0, "config loaded from {}", config_path.display());
+        debug_log!(debug, "config loaded from {}", config_path.display());
     }
     let config = parse_config(&std::fs::read_to_string(&config_path)?)?;
 
     if args.debug {
-        debug_log!(t0, "fetching model weights from {}", args.model_id);
+        debug_log!(debug, "fetching model weights from {}", args.model_id);
     }
     let safetensors_files = match hub_file(&repo, "model.safetensors.index.json") {
         Ok(index_path) => hub_load_safetensors(&repo, &index_path)?,
@@ -411,7 +435,7 @@ fn main() -> Result<()> {
             .map(|m| m.len())
             .sum();
         debug_log!(
-            t0,
+            debug,
             "{} weight file(s), {:.1} MB total",
             safetensors_files.len(),
             total_bytes as f64 / 1_048_576.0
@@ -419,7 +443,7 @@ fn main() -> Result<()> {
     }
 
     if args.debug {
-        debug_log!(t0, "loading model into memory");
+        debug_log!(debug, "loading model into memory");
     }
     // SAFETY: The safetensors files are downloaded from HuggingFace Hub and are not
     // modified while memory-mapped. The mmap lifetime is tied to the VarBuilder.
@@ -427,7 +451,7 @@ fn main() -> Result<()> {
         unsafe { VarBuilder::from_mmaped_safetensors(&safetensors_files, DType::F32, &device)? };
     let model = from_config_value(config, vb)?;
     if args.debug {
-        debug_log!(t0, "model loaded successfully");
+        debug_log!(debug, "model loaded successfully");
     }
 
     if let Err(msg) = validate_beam(model.architecture(), args.beam.as_ref()) {
@@ -443,11 +467,6 @@ fn main() -> Result<()> {
         ..DecodingConfig::default()
     };
 
-    // The other modes exist to avoid encoding the whole file at once.
-    if args.debug && mode == Mode::Whole {
-        print_debug_features(&model, &args.input)?;
-    }
-
     if !matches!(mode, Mode::Stream(_))
         && let Ok(meta) = std::fs::metadata(&args.input)
     {
@@ -461,39 +480,48 @@ fn main() -> Result<()> {
     }
 
     if args.debug {
-        debug_log!(t0, "starting transcription of {}", args.input.display());
+        debug_log!(debug, "starting transcription of {}", args.input.display());
     }
     let result = match mode {
         Mode::Stream(chunking) => {
             if args.debug {
                 debug_log!(
-                    t0,
+                    debug,
                     "streaming mode: chunk={:.1}s overlap={:.1}s",
                     chunking.chunk_secs(),
                     chunking.overlap_secs()
                 );
             }
             let progressive = matches!(args.format, OutputFormat::Text) && !args.timestamps;
-            let mut stdout = std::io::stdout();
-            model.transcribe_file_streaming(
-                &args.input,
-                &decoding_config,
-                chunking,
-                |progress| {
-                    if progressive {
-                        print_progressive(&progress, &mut stdout).map_err(candle::Error::wrap)?;
-                    }
-                    if args.debug && !progress.done {
-                        debug_log!(
-                            t0,
-                            "streamed {:.1}s, tokens={}",
-                            progress.processed_secs,
-                            progress.total_tokens
-                        );
-                    }
-                    Ok(())
-                },
-            )?
+            let transcribe = || {
+                let mut stdout = std::io::stdout();
+                model.transcribe_file_streaming(
+                    &args.input,
+                    &decoding_config,
+                    chunking,
+                    |progress| {
+                        if progressive {
+                            print_progressive(&progress, &mut stdout)
+                                .map_err(candle::Error::wrap)?;
+                        }
+                        if args.debug && !progress.done {
+                            debug_log!(
+                                debug,
+                                "streamed {:.1}s, tokens={}",
+                                progress.processed_secs,
+                                progress.total_tokens
+                            );
+                        }
+                        Ok(())
+                    },
+                )
+            };
+            // Debug lines would land in the middle of the transcript line.
+            if progressive {
+                debug.hold_during(transcribe)?
+            } else {
+                transcribe()?
+            }
         }
         Mode::Chunked(chunking) => {
             model.transcribe(&args.input, &decoding_config, Some(chunking))?
@@ -502,18 +530,19 @@ fn main() -> Result<()> {
     };
 
     if args.debug {
-        debug_log!(t0, "transcription complete");
+        debug_log!(debug, "transcription complete");
         let token_count = result.iter_tokens().count();
         debug_log!(
-            t0,
+            debug,
             "text_len={} tokens={} sentences={}",
             result.text().len(),
             token_count,
             result.sentences().len()
         );
         for (i, tok) in result.iter_tokens().take(20).enumerate() {
-            eprintln!(
-                "         tok[{i}] id={} text={:?} start={:.3} dur={:.3} conf={:.3}",
+            debug_log!(
+                debug,
+                "tok[{i}] id={} text={:?} start={:.3} dur={:.3} conf={:.3}",
                 tok.id(),
                 tok.text(),
                 tok.start(),
@@ -522,7 +551,7 @@ fn main() -> Result<()> {
             );
         }
         if token_count > 20 {
-            eprintln!("         ... ({} more tokens)", token_count - 20);
+            debug_log!(debug, "... ({} more tokens)", token_count - 20);
         }
     }
 
@@ -531,7 +560,7 @@ fn main() -> Result<()> {
         print_output(&args, &device, &result)?;
     }
     if args.debug {
-        debug_log!(t0, "done");
+        debug_log!(debug, "done");
     }
     Ok(())
 }
@@ -709,12 +738,65 @@ mod tests {
         }
     }
 
+    /// A writer whose bytes the test can read while a `DebugOutput` owns it.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SharedBuf {
+        /// The written lines with their `[  0.000s] ` time prefix removed.
+        fn lines(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|l| l.split_once("s] ").unwrap().1.to_string())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn debug_lines_wait_until_the_streamed_transcript_ends() {
+        // `--stream --debug` used to write debug lines in the middle of the
+        // transcript line.
+        let buf = SharedBuf::default();
+        let debug = Arc::new(DebugOutput::new(Instant::now(), Box::new(buf.clone())));
+        let logger = DebugLogger(debug.clone());
+        debug_log!(debug, "before");
+        assert_eq!(buf.lines(), ["before"]);
+        let result: Result<(), &str> = debug.hold_during(|| {
+            debug_log!(debug, "streamed 30.0s");
+            log::Log::log(
+                &logger,
+                &log::Record::builder()
+                    .target("parakeet_candle_rs::parakeet::tdt")
+                    .args(format_args!("decoder step"))
+                    .build(),
+            );
+            assert_eq!(buf.lines(), ["before"], "held lines were written");
+            Err("stream failed")
+        });
+        assert_eq!(result, Err("stream failed"));
+        assert_eq!(buf.lines(), ["before", "streamed 30.0s", "decoder step"]);
+        debug_log!(debug, "after");
+        assert_eq!(buf.lines().last().unwrap(), "after");
+    }
+
     #[test]
     fn debug_logger_shows_only_this_crate() {
         use log::Log;
-        let logger = StderrLogger {
-            start: Instant::now(),
-        };
+        let logger = DebugLogger(Arc::new(DebugOutput::new(
+            Instant::now(),
+            Box::new(std::io::sink()),
+        )));
         let enabled = |target| {
             logger.enabled(
                 &log::Metadata::builder()

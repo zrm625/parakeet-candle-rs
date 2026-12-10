@@ -702,18 +702,39 @@ mod tests {
 
     #[test]
     fn progress_keeps_reported_token_the_merge_drops() {
-        // Window [0,3) reports 1 and 2 before the 2 s boundary. Window [2,5)
-        // has too few overlap tokens to align, so the merge cuts at 2.04 s
-        // and drops the reported token 2. The result keeps it.
+        // Window [0,3) reports 1, 2 and 3 before the 2 s boundary. Window
+        // [2,5) repeats 1 and 2 and then has 7, so the merge keeps window
+        // [0,3) up to its 2 and continues with 7, dropping the reported
+        // token 3. The result keeps it.
         let (seen, result) = run_scripted(
             5,
             &[
-                vec![(1, 0.5, 0.6), (2, 1.99, 2.08)],
-                vec![(3, 0.0, 0.02), (4, 0.1, 0.11)],
+                vec![(1, 1.8, 1.85), (2, 1.9, 1.95), (3, 1.97, 2.05)],
+                vec![(1, 0.0, 0.05), (2, 0.06, 0.08), (7, 0.5, 0.6)],
             ],
         );
-        assert_eq!(result, vec![1, 2, 4]);
+        assert_eq!(result, vec![1, 2, 3, 7]);
         assert_eq!(seen, result);
+    }
+
+    #[test]
+    fn merge_keeps_token_straddling_the_cut() {
+        // Window [2,5) has too few overlap tokens to align, so the merge
+        // cuts at (2.08 + 2.0) / 2 = 2.04 s. Window [0,3)'s token 2 runs
+        // from 1.99 s to 2.08 s, across the cut, and window [2,5) has the
+        // same word from 2.0 s. It used to be dropped from both windows.
+        let windows = [
+            vec![(1, 0.5, 0.6), (2, 1.99, 2.08)],
+            vec![(2, 0.0, 0.08), (4, 0.5, 0.6)],
+        ];
+        let result = run_slice(&ramp(5 * SR), Chunking::new(3.0, 1.0).unwrap(), |s| {
+            Ok(scripted(&windows, s))
+        })
+        .unwrap();
+        assert_eq!(ids(&result), vec![1, 2, 4]);
+        let (seen, streamed) = run_scripted(5, &windows);
+        assert_eq!(streamed, vec![1, 2, 4]);
+        assert_eq!(seen, streamed);
     }
 
     #[test]

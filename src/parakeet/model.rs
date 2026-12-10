@@ -22,7 +22,9 @@ pub struct Greedy;
 #[derive(Debug, Clone)]
 pub enum Decoding {
     Greedy(Greedy),
-    /// Beam search. Only TDT models use it; RNNT and CTC decode greedily.
+    /// Beam search. Only TDT and TDT-CTC models support it; see
+    /// [`Architecture::supports_beam`]. Transcribing with an RNNT or CTC
+    /// model returns an error.
     Beam(Beam),
 }
 
@@ -264,6 +266,15 @@ pub enum Architecture {
     TdtCtc,
 }
 
+impl Architecture {
+    /// Whether models of this architecture can decode with
+    /// [`Decoding::Beam`]. Only TDT and TDT-CTC can; RNNT and CTC decode
+    /// greedily only.
+    pub fn supports_beam(self) -> bool {
+        matches!(self, Self::Tdt | Self::TdtCtc)
+    }
+}
+
 /// A loaded Parakeet model: a Conformer encoder and one decoder.
 ///
 /// Inference takes `&self` and never modifies the model, so one loaded
@@ -306,6 +317,20 @@ impl ParakeetModel {
         self.decoder.vocabulary()
     }
 
+    /// Fails if this model can't decode with `config`, before any audio is
+    /// read or encoded.
+    fn check_decoding(&self, config: &DecodingConfig) -> Result<()> {
+        match config.decoding {
+            Decoding::Beam(_) if !self.architecture.supports_beam() => {
+                Err(candle::Error::Msg(format!(
+                    "beam search needs a TDT or TDT-CTC model, but the model is {:?}",
+                    self.architecture
+                )))
+            }
+            Decoding::Beam(_) | Decoding::Greedy(_) => Ok(()),
+        }
+    }
+
     /// Runs the Conformer encoder on a log-mel batch from [`get_logmel`],
     /// computed as [`generate`](Self::generate) describes.
     ///
@@ -324,15 +349,24 @@ impl ParakeetModel {
     /// audio down and resample it first; [`load_audio`] and [`AudioReader`]
     /// do both for files. Features computed at another rate or with other
     /// settings give a wrong transcript without an error.
+    ///
+    /// Fails if `config` asks for beam search and the model's architecture
+    /// doesn't support it; see [`Architecture::supports_beam`].
     pub fn generate(&self, mel: &Tensor, config: &DecodingConfig) -> Result<Vec<AlignedResult>> {
+        self.check_decoding(config)?;
         let mel = if mel.dims().len() == 2 {
             mel.unsqueeze(0)?
         } else {
             mel.clone()
         };
+        log::debug!("mel dims={:?}", mel.dims());
         let (features, lengths) = self.encoder.forward(&mel)?;
+        let lengths = lengths.to_vec1::<i64>()?;
+        log::debug!(
+            "encoder features dims={:?} lengths={lengths:?}",
+            features.dims()
+        );
         lengths
-            .to_vec1::<i64>()?
             .into_iter()
             .enumerate()
             .map(|(row, length)| {
@@ -356,6 +390,12 @@ impl ParakeetModel {
     /// running the model. Every file transcription path decodes through
     /// here, so they all treat short input the same way.
     fn generate_samples(&self, samples: &[f32], config: &DecodingConfig) -> Result<AlignedResult> {
+        let sample_rate = self.sample_rate();
+        log::debug!(
+            "audio {} samples, {:.2}s at {sample_rate} Hz",
+            samples.len(),
+            samples.len() as f64 / sample_rate as f64
+        );
         if samples.len() < self.preprocessor.hop_length() {
             return Ok(sentences_to_result(&[]));
         }
@@ -372,13 +412,16 @@ impl ParakeetModel {
     /// A file with less than one hop of audio, including an empty file,
     /// gives an empty result, as it does with
     /// [`transcribe_file_streaming`](Self::transcribe_file_streaming). A
-    /// packet that fails to decode is an error; see [`AudioReader`].
+    /// packet that fails to decode is an error; see [`AudioReader`]. A
+    /// decoding the model doesn't support is an error, as with
+    /// [`generate`](Self::generate), and the file isn't read.
     pub fn transcribe(
         &self,
         path: &Path,
         config: &DecodingConfig,
         chunking: Option<Chunking>,
     ) -> Result<AlignedResult> {
+        self.check_decoding(config)?;
         let Some(chunking) = chunking else {
             let audio = load_audio(path, self.sample_rate())?;
             return self.generate_samples(&audio, config);
@@ -403,7 +446,8 @@ impl ParakeetModel {
     /// error from `on_progress` stops transcription and is returned.
     ///
     /// Short and empty files give an empty result, and an undecodable
-    /// packet is an error, as with [`transcribe`](Self::transcribe).
+    /// packet or unsupported decoding is an error, as with
+    /// [`transcribe`](Self::transcribe).
     pub fn transcribe_file_streaming(
         &self,
         path: &Path,
@@ -411,6 +455,7 @@ impl ParakeetModel {
         chunking: Chunking,
         on_progress: impl FnMut(ChunkProgress<'_>) -> Result<()>,
     ) -> Result<AlignedResult> {
+        self.check_decoding(config)?;
         let sample_rate = self.sample_rate();
         let hop_length = self.preprocessor.hop_length();
         let window = chunking.window(sample_rate, hop_length)?;
@@ -426,11 +471,15 @@ impl ParakeetModel {
 
     /// Starts an incremental transcription session with a rotating encoder
     /// cache. The model is borrowed for the session and is not modified.
+    ///
+    /// Fails if the model can't decode with `decoding`, as
+    /// [`generate`](Self::generate) does.
     pub fn stream(
         &self,
         config: StreamingConfig,
         decoding: DecodingConfig,
     ) -> Result<StreamingParakeet<'_>> {
+        self.check_decoding(&decoding)?;
         StreamingParakeet::new(self, config, decoding)
     }
 }

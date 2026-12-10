@@ -86,7 +86,8 @@ impl Decoder for CtcDecoder {
         &self.vocabulary
     }
 
-    /// Always greedy; `config` is ignored.
+    /// Always greedy; `config` is ignored, since `ParakeetModel` rejects beam
+    /// search for CTC before decoding.
     ///
     /// A token's span runs until the next token starts, so unless `end` is
     /// [`WindowEnd::UtteranceEnd`] the window's last token is not returned
