@@ -213,11 +213,12 @@ const MAX_REPLACED_PACKET_SECS: usize = 10;
 /// failed to decode, which starts at `pts` and lasts `dur` ticks of
 /// `time_base`.
 ///
-/// The silence ends where the next packet starts, at `next_pts`, when there
-/// is one after `pts`, and after `dur` otherwise. Containers can round each
-/// duration down to whole ticks (Matroska does), while timestamps are each
-/// rounded once, so ending at the next timestamp keeps a run of replaced
-/// packets as long as the audio it stands for. Both ends are rounded to the
+/// The silence ends where the next packet starts, at `next_pts`, when that
+/// is within one tick of `pts + dur` or `dur` is unknown (zero), and after
+/// `dur` otherwise. Containers can round each duration down to whole ticks
+/// (Matroska does), while timestamps are each rounded once, so ending at the
+/// next timestamp keeps a run of replaced packets as long as the audio it
+/// stands for. Both ends are rounded to the
 /// nearest frame. `None` if the length is unknown (no later `next_pts` and a
 /// zero `dur`) or longer than [`MAX_REPLACED_PACKET_SECS`].
 fn silence_frames(
@@ -228,10 +229,15 @@ fn silence_frames(
     sample_rate: usize,
 ) -> Option<usize> {
     let start = i128::from(pts.get());
-    let end = match next_pts.map(|next| i128::from(next.get())) {
-        Some(next) if next > start => next,
-        _ if dur.get() > 0 => start + i128::from(dur.get()),
-        _ => return None,
+    let declared = (dur.get() > 0).then(|| start + i128::from(dur.get()));
+    let end = match (next_pts.map(|next| i128::from(next.get())), declared) {
+        // Within a tick of the declared end, the next timestamp is the more
+        // precise end. Further away, the timestamps jump, and decoded audio
+        // doesn't follow such jumps either.
+        (Some(next), Some(declared)) if next > start && (next - declared).abs() <= 1 => next,
+        (_, Some(declared)) => declared,
+        (Some(next), None) if next > start => next,
+        (_, None) => return None,
     };
     let numer = i128::from(time_base.numer.get()) * i128::try_from(sample_rate).ok()?;
     let denom = i128::from(time_base.denom.get());
@@ -1403,13 +1409,19 @@ mod tests {
         assert_eq!(frames(0, 0, None, tb(1, 16_000), 16_000), None);
         assert_eq!(frames(0, 0, Some(0), tb(1, 16_000), 16_000), None);
         assert_eq!(frames(0, 0, Some(320), tb(1, 16_000), 16_000), Some(320));
+        // A jump in the timestamps after the packet is not silence.
+        assert_eq!(
+            frames(0, 320, Some(16_000), tb(1, 16_000), 16_000),
+            Some(320)
+        );
+        assert_eq!(frames(0, 320, Some(321), tb(1, 16_000), 16_000), Some(321));
         // Up to 10 s is replaced; anything longer is implausible.
         assert_eq!(
             frames(0, 160_000, None, tb(1, 16_000), 16_000),
             Some(160_000)
         );
         assert_eq!(frames(0, 160_001, None, tb(1, 16_000), 16_000), None);
-        assert_eq!(frames(0, 1, Some(160_001), tb(1, 16_000), 16_000), None);
+        assert_eq!(frames(0, 0, Some(160_001), tb(1, 16_000), 16_000), None);
         assert_eq!(frames(0, u64::MAX, None, tb(1, 16_000), 16_000), None);
     }
 
