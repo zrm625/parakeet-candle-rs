@@ -812,7 +812,9 @@ fn mel_filterbank(sr: usize, n_fft: usize, n_mels: usize) -> Vec<f32> {
 }
 
 /// `len` samples of `kind`, as `torch.<kind>_window(len, periodic=False)`
-/// computes them for NeMo.
+/// computes them for NeMo: in float32, in torch's order of operations, so
+/// that rounding matches too. Blackman's endpoints, for example, are
+/// -2.98e-8 rather than 0, which matters with a tiny log guard.
 fn window_values(kind: Window, len: usize) -> Vec<f32> {
     // Every formula below divides by `len - 1`. torch gives a one-sample
     // window of any kind the value 1.
@@ -820,15 +822,25 @@ fn window_values(kind: Window, len: usize) -> Vec<f32> {
         return vec![1.0];
     }
     let n = (len - 1) as f64;
-    let phase = |i: usize| 2.0 * std::f64::consts::PI * i as f64 / n;
-    let value = |i: usize| match kind {
-        Window::Hann => 0.5 - 0.5 * phase(i).cos(),
-        Window::Hamming => 0.54 - 0.46 * phase(i).cos(),
-        Window::Blackman => 0.42 - 0.5 * phase(i).cos() + 0.08 * (2.0 * phase(i)).cos(),
-        Window::Bartlett => 1.0 - (2.0 * i as f64 / n - 1.0).abs(),
-        Window::None => 1.0,
+    let ramp = |scale: f64| (0..len).map(move |i| i as f32 * scale as f32);
+    let cosine = |alpha: f32, beta: f32| -> Vec<f32> {
+        ramp(2.0 * std::f64::consts::PI / n)
+            .map(|x| x.cos() * -beta + alpha)
+            .collect()
     };
-    (0..len).map(|i| value(i) as f32).collect()
+    match kind {
+        Window::Hann => cosine(0.5, 0.5),
+        Window::Hamming => cosine(0.54, 0.46),
+        Window::Blackman => ramp(std::f64::consts::PI / n)
+            .map(|x| (x * 4.0).cos() * 0.08 - (x * 2.0).cos() * 0.5 + 0.42)
+            .collect(),
+        // torch reflects the second half as 2 - x.
+        Window::Bartlett => ramp(2.0 / n)
+            .enumerate()
+            .map(|(i, x)| if i > (len - 1) / 2 { 2.0 - x } else { x })
+            .collect(),
+        Window::None => vec![1.0; len],
+    }
 }
 
 /// Magnitude of one FFT bin raised to `power`. The `power == 2` case skips the
@@ -1087,9 +1099,10 @@ mod tests {
             (
                 Window::Blackman,
                 [
-                    &[0.0, 0.13, 0.63, 1.0, 0.6299999, 0.13, 0.0],
+                    &[-2.98e-8, 0.13, 0.63, 1.0, 0.6299999, 0.13, -2.98e-8],
                     &[
-                        0.0, 0.0904534, 0.4591829, 0.9203637, 0.9203636, 0.459183, 0.0904533, 0.0,
+                        -2.98e-8, 0.0904534, 0.4591829, 0.9203637, 0.9203636, 0.459183, 0.0904533,
+                        -2.98e-8,
                     ],
                 ],
             ),
@@ -1103,6 +1116,10 @@ mod tests {
                 ],
             ),
         ];
+        // Rounding near zero matters with a tiny log guard: torch's float32
+        // Blackman endpoints are 0.08 - 0.5 + 0.42 = -2.9802322e-8, not 0.
+        let blackman = window_values(Window::Blackman, 400);
+        assert_eq!((blackman[0], blackman[399]), (-2.9802322e-8, -2.9802322e-8));
         for (kind, lengths) in expected {
             for want in lengths {
                 let got = window_values(kind, want.len());

@@ -56,15 +56,14 @@ def _load_features_module() -> types.ModuleType:
 
 _features = _load_features_module()
 
-# Config keys that don't change evaluation-mode features for one utterance:
-# dither is training-only, and the frames pad_to adds after the valid length
-# are masked by the encoder.
-_IGNORED = {"_target_", "dither", "pad_to", "pad_value"}
+# Config keys that don't change evaluation-mode features. dither is
+# training-only.
+_IGNORED = {"_target_", "dither"}
 # Keys with only one supported value.
 _FIXED = {"log": True, "frame_splicing": 1}
 _PASSED = {
     "sample_rate", "normalize", "window", "n_fft", "preemph", "features",
-    "log_zero_guard_type", "log_zero_guard_value", "mag_power",
+    "log_zero_guard_type", "log_zero_guard_value", "mag_power", "pad_to", "pad_value",
 }
 
 
@@ -85,15 +84,18 @@ def filterbank(config: dict):
         n_window_size=int(config["window_size"] * sr),
         n_window_stride=int(config["window_stride"] * sr),
         dither=0.0,
-        pad_to=0,
+        # AudioToMelSpectrogramPreprocessor's default; FilterbankFeatures'
+        # is the same.
+        pad_to=kwargs.pop("pad_to", 16),
         **kwargs,
     ).eval()
 
 
 def logmel(samples: np.ndarray, config: dict) -> np.ndarray:
     """NeMo's normalized log-mel of float32 mono `samples`, shaped
-    (frames, features). Only the valid frames are returned; NeMo's encoder
-    masks the rest."""
+    (frames, features). Only the valid frames are returned: NeMo fills the
+    rest, including any pad_to padding, with pad_value, and its encoder
+    masks them."""
     features = filterbank(config)
     x = torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32))[None]
     with torch.no_grad():
