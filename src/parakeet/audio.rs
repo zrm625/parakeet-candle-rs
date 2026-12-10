@@ -12,7 +12,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Duration, TimeBase};
+use symphonia::core::units::{Duration, TimeBase, Timestamp};
 
 /// The spectrogram window applied to each frame, as NeMo names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -204,17 +204,33 @@ pub enum UndecodablePackets {
     ReplaceWithSilence,
 }
 
-/// The number of frames at `sample_rate` in a packet of `dur` ticks of
-/// `time_base`, or `None` if the duration is unknown (zero) or too large.
-fn packet_frames(dur: Duration, time_base: TimeBase, sample_rate: usize) -> Option<usize> {
+/// The longest packet, in seconds, that [`AudioReader`] replaces with
+/// silence. Real packets are far shorter, so a longer duration is itself
+/// damage, and allocating it could exhaust memory.
+const MAX_REPLACED_PACKET_SECS: usize = 10;
+
+/// The number of frames at `sample_rate` in a packet that starts at `pts`
+/// and lasts `dur` ticks of `time_base`. Both ends are rounded to the
+/// nearest frame, so a run of packets gets exactly the frames between its
+/// first start and last end, even when a tick isn't a whole number of
+/// frames. `None` if the duration is unknown (zero) or longer than
+/// [`MAX_REPLACED_PACKET_SECS`].
+fn packet_frames(
+    pts: Timestamp,
+    dur: Duration,
+    time_base: TimeBase,
+    sample_rate: usize,
+) -> Option<usize> {
     if dur.get() == 0 {
         return None;
     }
-    let numer = u128::from(dur.get())
-        * u128::from(time_base.numer.get())
-        * u128::try_from(sample_rate).ok()?;
-    let denom = u128::from(time_base.denom.get());
-    usize::try_from((numer + denom / 2) / denom).ok()
+    let numer = i128::from(time_base.numer.get()) * i128::try_from(sample_rate).ok()?;
+    let denom = i128::from(time_base.denom.get());
+    let to_frame = |ticks: i128| (2 * ticks * numer + denom).div_euclid(2 * denom);
+    let start = i128::from(pts.get());
+    let frames = to_frame(start + i128::from(dur.get())) - to_frame(start);
+    let max = i128::try_from(MAX_REPLACED_PACKET_SECS * sample_rate).ok()?;
+    usize::try_from(frames).ok().filter(|_| frames <= max)
 }
 
 const RESAMPLE_CHUNK_SIZE: usize = 1024;
@@ -560,11 +576,14 @@ impl AudioReader {
             {
                 let (time_base, frames) = self
                     .time_base
-                    .and_then(|tb| Some((tb, packet_frames(packet.dur, tb, self.source_sr)?)))
+                    .and_then(|tb| {
+                        let frames = packet_frames(packet.pts, packet.dur, tb, self.source_sr)?;
+                        Some((tb, frames))
+                    })
                     .ok_or_else(|| {
                         candle::Error::Msg(format!(
-                            "failed to decode audio packet: {e}; \
-                             can't replace it with silence because its duration is unknown"
+                            "failed to decode audio packet: {e}; can't replace it with \
+                             silence because its duration is unknown or implausible"
                         ))
                     })?;
                 log::warn!(
@@ -1315,14 +1334,26 @@ mod tests {
     #[test]
     fn packet_frames_converts_time_base_ticks() {
         let tb = |numer, denom| TimeBase::try_new(numer, denom).unwrap();
-        let dur = |ticks: u64| Duration::from(ticks);
+        let frames = |pts: i64, dur: u64, time_base, sr| {
+            packet_frames(Timestamp::new(pts), Duration::from(dur), time_base, sr)
+        };
         // Ticks are frames when the time base is one over the sample rate.
-        assert_eq!(packet_frames(dur(505), tb(1, 16_000), 16_000), Some(505));
+        assert_eq!(frames(0, 505, tb(1, 16_000), 16_000), Some(505));
         // Millisecond ticks: 20 ms at 16 kHz.
-        assert_eq!(packet_frames(dur(20), tb(1, 1_000), 16_000), Some(320));
-        // Rounded to the nearest frame: 1/3 s at 16 kHz is 5333.3 frames.
-        assert_eq!(packet_frames(dur(1), tb(1, 3), 16_000), Some(5_333));
+        assert_eq!(frames(40, 20, tb(1, 1_000), 16_000), Some(320));
+        // A tick of 1/3 s is 5333.3 frames at 16 kHz. Each packet's ends
+        // are rounded, so three packets in a row add up to exactly 1 s.
+        let thirds: Vec<_> = (0..3)
+            .map(|pts| frames(pts, 1, tb(1, 3), 16_000).unwrap())
+            .collect();
+        assert_eq!(thirds, [5_333, 5_334, 5_333]);
+        // Negative timestamps, such as encoder delay, round the same way.
+        assert_eq!(frames(-1, 1, tb(1, 3), 16_000), Some(5_333));
         // A zero duration means the container doesn't know it.
-        assert_eq!(packet_frames(dur(0), tb(1, 16_000), 16_000), None);
+        assert_eq!(frames(0, 0, tb(1, 16_000), 16_000), None);
+        // Up to 10 s is replaced; anything longer is implausible.
+        assert_eq!(frames(0, 160_000, tb(1, 16_000), 16_000), Some(160_000));
+        assert_eq!(frames(0, 160_001, tb(1, 16_000), 16_000), None);
+        assert_eq!(frames(0, u64::MAX, tb(1, 16_000), 16_000), None);
     }
 }
