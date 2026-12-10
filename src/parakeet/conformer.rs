@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use candle::{D, DType, ModuleT, Result, Tensor};
 use candle_nn::{
     BatchNorm, Conv1d, Conv1dConfig, Conv2d, Conv2dConfig, LayerNorm, Linear, Module, VarBuilder,
@@ -20,7 +22,8 @@ pub(crate) struct ConformerArgs {
     pub(crate) subsampling: String,
     pub(crate) conv_kernel_size: usize,
     pub(crate) subsampling_conv_channels: usize,
-    pub(crate) pos_emb_max_len: usize,
+    #[serde(deserialize_with = "deserialize_pos_emb_max_len")]
+    pub(crate) pos_emb_max_len: NonZeroUsize,
     #[serde(default)]
     pub(crate) causal_downsampling: bool,
     #[serde(default = "default_true")]
@@ -33,6 +36,23 @@ pub(crate) struct ConformerArgs {
 
 fn default_true() -> bool {
     true
+}
+
+/// Reads `pos_emb_max_len`, which must be at least 1: the relative
+/// positional table spans `2 * pos_emb_max_len - 1` positions.
+fn deserialize_pos_emb_max_len<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<NonZeroUsize, D::Error> {
+    use serde::{Deserialize, de::Error};
+    let value = i64::deserialize(deserializer)?;
+    usize::try_from(value)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| {
+            D::Error::custom(format!(
+                "encoder.pos_emb_max_len must be at least 1, got {value}"
+            ))
+        })
 }
 
 /// How many mel frames make one encoder frame: 1, or a power of two built
