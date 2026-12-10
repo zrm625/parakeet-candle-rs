@@ -771,6 +771,20 @@ mod tests {
     }
 
     #[test]
+    fn pos_emb_max_len_below_one_is_rejected() {
+        for value in [0, -1] {
+            for architecture in ARCHITECTURES {
+                let mut config = config(architecture);
+                config["encoder"]["pos_emb_max_len"] = value.into();
+                assert_rejected(
+                    config,
+                    &format!("encoder.pos_emb_max_len must be at least 1, got {value}"),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn empty_durations_are_rejected() {
         let mut config = config(Architecture::Tdt);
         config["decoding"]["durations"] = serde_json::json!([]);

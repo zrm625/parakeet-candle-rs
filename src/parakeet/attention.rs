@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use candle::{D, DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module, VarBuilder, ops::softmax_last_dim};
 
@@ -210,7 +212,7 @@ impl RelPositionMultiHeadAttention {
 #[derive(Debug, Clone)]
 pub(crate) struct RelPositionalEncoding {
     d_model: usize,
-    max_len: usize,
+    max_len: NonZeroUsize,
     scale: f64,
     pe: Tensor,
 }
@@ -218,7 +220,7 @@ pub(crate) struct RelPositionalEncoding {
 impl RelPositionalEncoding {
     pub(crate) fn new(
         d_model: usize,
-        max_len: usize,
+        max_len: NonZeroUsize,
         scale_input: bool,
         device: &Device,
     ) -> Result<Self> {
@@ -236,7 +238,9 @@ impl RelPositionalEncoding {
         })
     }
 
-    fn build_pe(d_model: usize, max_len: usize, device: &Device) -> Result<Tensor> {
+    /// Builds the table for positions `max_len - 1` down to `-(max_len - 1)`.
+    fn build_pe(d_model: usize, max_len: NonZeroUsize, device: &Device) -> Result<Tensor> {
+        let max_len = max_len.get();
         let len = 2 * max_len - 1;
         let mut data = vec![0f32; len * d_model];
         let mut div_term = Vec::with_capacity(d_model / 2);
@@ -265,18 +269,18 @@ impl RelPositionalEncoding {
     /// Both paths produce the same values for the same positions.
     pub(crate) fn forward(&self, x: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
         let (_, seq_len, _) = x.dims3()?;
-        let input_len = seq_len + offset;
-        if input_len == 0 {
+        let Some(input_len) = NonZeroUsize::new(seq_len + offset) else {
             return Err(candle::Error::Msg(
                 "relative positional encoding needs at least one frame".to_string(),
             ));
-        }
+        };
         let pos_emb = if input_len > self.max_len {
             Self::build_pe(self.d_model, input_len, x.device())?
         } else {
             // The table holds positions `max_len - 1` down to
             // `-(max_len - 1)`, with position 0 at index `max_len - 1`.
-            let center = self.max_len - 1;
+            let center = self.max_len.get() - 1;
+            let input_len = input_len.get();
             self.pe
                 .narrow(1, center - (input_len - 1), 2 * input_len - 1)?
         };
@@ -289,10 +293,14 @@ impl RelPositionalEncoding {
 mod tests {
     use super::*;
 
+    fn len(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
     #[test]
     fn rel_pos_encoding_rejects_zero_frames() {
         let device = Device::Cpu;
-        let pos_enc = RelPositionalEncoding::new(8, 16, false, &device).unwrap();
+        let pos_enc = RelPositionalEncoding::new(8, len(16), false, &device).unwrap();
         let empty = Tensor::zeros((1, 0, 8), DType::F32, &device).unwrap();
         assert!(pos_enc.forward(&empty, 0).is_err());
         // With cached frames before it, an empty chunk still has positions.
@@ -303,8 +311,8 @@ mod tests {
     #[test]
     fn rel_pos_encoding_beyond_max_len_matches_a_larger_table() {
         let device = Device::Cpu;
-        let small = RelPositionalEncoding::new(8, 4, false, &device).unwrap();
-        let large = RelPositionalEncoding::new(8, 32, false, &device).unwrap();
+        let small = RelPositionalEncoding::new(8, len(4), false, &device).unwrap();
+        let large = RelPositionalEncoding::new(8, len(32), false, &device).unwrap();
         for (frames, offset) in [(1, 0), (4, 0), (5, 0), (3, 6), (20, 0)] {
             let x = Tensor::zeros((1, frames, 8), DType::F32, &device).unwrap();
             let (_, from_small) = small.forward(&x, offset).unwrap();
