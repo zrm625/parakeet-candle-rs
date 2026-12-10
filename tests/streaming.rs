@@ -121,15 +121,16 @@ fn stream(model: &ParakeetModel, audio: &[f32], chunk: usize) -> AlignedResult {
     stream.finalize().unwrap()
 }
 
-/// Each token's text and start in encoder frames.
-fn tokens(result: &AlignedResult) -> Vec<(String, usize)> {
+/// Each token's text, start and end in encoder frames.
+fn tokens(result: &AlignedResult) -> Vec<(String, usize, usize)> {
+    let frame = |secs: f64| {
+        let frame = secs / FRAME_SECS;
+        assert!((frame - frame.round()).abs() < 1e-6, "{secs} s");
+        frame.round() as usize
+    };
     result
         .iter_tokens()
-        .map(|t| {
-            let frame = t.start() / FRAME_SECS;
-            assert!((frame - frame.round()).abs() < 1e-6, "start {}", t.start());
-            (t.text().to_string(), frame.round() as usize)
-        })
+        .map(|t| (t.text().to_string(), frame(t.start()), frame(t.end())))
         .collect()
 }
 
@@ -143,7 +144,7 @@ fn tdt_streaming_matches_offline() {
     let model = tdt_model();
     let audio = tone(LEN);
     let expected = tokens(&offline(&model, &audio));
-    let starts: Vec<usize> = expected.iter().map(|(_, s)| *s).collect();
+    let starts: Vec<usize> = expected.iter().map(|(_, s, _)| *s).collect();
     assert_eq!(starts, (0..25).step_by(3).collect::<Vec<_>>());
     for chunk in [HOP, 1000, 1234, 4000, LEN] {
         assert_eq!(
@@ -156,10 +157,11 @@ fn tdt_streaming_matches_offline() {
 
 #[test]
 fn ctc_repeat_across_windows_is_one_token() {
+    // The token spans all 25 frames however the audio is split.
     let model = ctc_model();
     let audio = tone(LEN);
     let expected = tokens(&offline(&model, &audio));
-    assert_eq!(expected, [("a".to_string(), 0)]);
+    assert_eq!(expected, [("a".to_string(), 0, 25)]);
     for chunk in [HOP, 1234, LEN] {
         assert_eq!(
             tokens(&stream(&model, &audio, chunk)),

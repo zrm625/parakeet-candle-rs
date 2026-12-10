@@ -8,7 +8,9 @@ use candle::{D, IndexOp, Result, Tensor};
 use candle_nn::ops::log_softmax;
 
 use crate::parakeet::alignment::AlignedToken;
-use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, confidence_from_logits};
+use crate::parakeet::decoder::{
+    Decoder, DecoderState, Transducer, WindowEnd, confidence_from_logits,
+};
 use crate::parakeet::model::{Decoding, DecodingConfig};
 use crate::parakeet::tokenizer;
 
@@ -214,6 +216,7 @@ impl Decoder for TdtDecoder {
         features: &Tensor,
         state: &DecoderState,
         config: &DecodingConfig,
+        _end: WindowEnd,
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
         // The previous call's last duration may skip this whole window.
         let length = features.dim(1)?;
@@ -490,7 +493,7 @@ impl TdtDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parakeet::decoder::{decode_frames, finishes, test_features};
+    use crate::parakeet::decoder::{decode_window, finishes, test_features};
     use crate::parakeet::model::Greedy;
     use crate::parakeet::rnnt::{constant_transducer, frame_transducer};
 
@@ -523,9 +526,16 @@ mod tests {
             decoding,
             ..DecodingConfig::default()
         };
-        finishes(move || decoder.decode(&test_features(frames), &DecoderState::default(), &config))
-            .unwrap()
-            .0
+        finishes(move || {
+            decoder.decode(
+                &test_features(frames),
+                &DecoderState::default(),
+                &config,
+                WindowEnd::UtteranceEnd,
+            )
+        })
+        .unwrap()
+        .0
     }
 
     /// Returns the log records this thread emits while running `f`.
@@ -566,7 +576,12 @@ mod tests {
             };
             captured_logs(|| {
                 decoder(0, 1, 3)
-                    .decode(&test_features(2), &DecoderState::default(), &config)
+                    .decode(
+                        &test_features(2),
+                        &DecoderState::default(),
+                        &config,
+                        WindowEnd::UtteranceEnd,
+                    )
                     .unwrap();
             })
         };
@@ -614,7 +629,7 @@ mod tests {
             let mut starts = Vec::new();
             for frames in splits {
                 let (tokens, next) =
-                    decode_frames(&decoder, &test_features(frames), &state, &config).unwrap();
+                    decode_window(&decoder, &test_features(frames), &state, &config).unwrap();
                 starts.extend(
                     tokens
                         .iter()
@@ -685,9 +700,15 @@ mod tests {
                 decoding,
                 ..DecodingConfig::default()
             };
-            let (tokens, _) =
-                finishes(move || decoder.decode(&features, &DecoderState::default(), &config))
-                    .unwrap();
+            let (tokens, _) = finishes(move || {
+                decoder.decode(
+                    &features,
+                    &DecoderState::default(),
+                    &config,
+                    WindowEnd::UtteranceEnd,
+                )
+            })
+            .unwrap();
             assert!(tokens.is_empty());
         }
     }

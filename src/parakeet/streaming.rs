@@ -8,7 +8,7 @@ use crate::parakeet::alignment::{
 use crate::parakeet::audio::get_logmel;
 use crate::parakeet::cache::RotatingConformerCache;
 use crate::parakeet::conformer::LocalContext;
-use crate::parakeet::decoder::{DecoderState, decode_frames};
+use crate::parakeet::decoder::{DecoderState, decode_last_window, decode_window};
 use crate::parakeet::model::{DecodingConfig, ParakeetModel};
 
 /// Settings for [`ParakeetModel::stream`]. Context sizes are in encoder
@@ -152,6 +152,10 @@ impl<'a> StreamingParakeet<'a> {
         Ok(self.result())
     }
 
+    /// The number of tokens that later audio can no longer change.
+    ///
+    /// For CTC this excludes the last token decoded so far, even when its
+    /// frames are final, because the next token's start decides its end.
     pub fn finalized_count(&self) -> usize {
         self.finalized_tokens.len()
     }
@@ -231,21 +235,25 @@ impl<'a> StreamingParakeet<'a> {
         let finalized_length = length - drop;
         let draft_length = features.dims3()?.1 - finalized_length;
         let decoder = self.model.decoder.as_ref();
-        let (mut finalized, mut state) = decode_frames(
-            decoder,
-            &features.narrow(1, 0, finalized_length)?,
-            &self.state,
-            &self.decoding_config,
-        )?;
-        if finalized.is_empty() {
-            state.forget_last_token();
-        }
-        let (mut draft, _) = decode_frames(
-            decoder,
-            &features.narrow(1, finalized_length, draft_length)?,
-            &state,
-            &self.decoding_config,
-        )?;
+        let config = &self.decoding_config;
+        let finalized_features = features.narrow(1, 0, finalized_length)?;
+        let draft_features = features.narrow(1, finalized_length, draft_length)?;
+        // The draft ends the utterance as far as it is known, so it holds
+        // any token the decoder keeps open after the finalized frames.
+        let (mut finalized, mut draft) = if flush {
+            // A flush keeps no lookahead, so the draft is empty.
+            let finalized = decode_last_window(decoder, &finalized_features, &self.state, config)?;
+            (finalized, Vec::new())
+        } else {
+            let (finalized, mut state) =
+                decode_window(decoder, &finalized_features, &self.state, config)?;
+            if finalized.is_empty() {
+                state.forget_last_token();
+            }
+            let draft = decode_last_window(decoder, &draft_features, &state, config)?;
+            self.state = state;
+            (finalized, draft)
+        };
 
         // The decoder times tokens from the first frame it sees, which is the
         // first frame not yet committed. Shift them to stream time.
@@ -256,7 +264,6 @@ impl<'a> StreamingParakeet<'a> {
             (self.committed_frames + finalized_length) as f64 * frame_secs,
         );
         self.committed_frames += finalized_length;
-        self.state = state;
         self.finalized_tokens.extend(finalized);
         self.draft_tokens = draft;
         Ok(())

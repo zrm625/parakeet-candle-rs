@@ -11,7 +11,7 @@ use crate::parakeet::audio::{AudioReader, PreprocessArgs, get_logmel, load_audio
 use crate::parakeet::chunking::{self, ChunkProgress, Chunking};
 use crate::parakeet::conformer::{Conformer, ConformerArgs};
 use crate::parakeet::ctc::{AuxCTCArgs, ConvASRDecoder, ConvASRDecoderArgs, CtcDecoder};
-use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, decode_frames};
+use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, decode_last_window};
 use crate::parakeet::rnnt::{JointArgs, JointNetwork, PredictArgs, PredictNetwork, RnntDecoder};
 use crate::parakeet::streaming::{StreamingConfig, StreamingParakeet};
 use crate::parakeet::tdt::{Beam, Durations, TdtDecoder};
@@ -337,7 +337,7 @@ impl ParakeetModel {
             .enumerate()
             .map(|(row, length)| {
                 let features = features.narrow(0, row, 1)?.narrow(1, 0, length as usize)?;
-                let (tokens, _) = decode_frames(
+                let tokens = decode_last_window(
                     self.decoder.as_ref(),
                     &features,
                     &DecoderState::default(),
