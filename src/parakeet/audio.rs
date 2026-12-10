@@ -886,6 +886,13 @@ fn mean_and_std(values: impl Iterator<Item = f32> + Clone) -> (f32, f32) {
 /// STFT has one more frame; it fills that frame with `pad_value` and its
 /// encoder masks it, so it is left out here. Input shorter than one hop
 /// gives zero frames.
+///
+/// One intended difference: a constant band normalizes to exactly 0. Such a
+/// band comes from digital silence, or from a mel filter that covers no FFT
+/// bin. NeMo's float32 mean of a constant row is off by a rounding error,
+/// which its `1e-5` guard then scales up: about -0.16 for one second of
+/// silence and -0.28 for two. That value depends on the length and on
+/// torch's summation order, so it is not reproduced.
 pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Result<Tensor> {
     let win_length = args.win_length;
     let hop_length = args.hop_length;
@@ -1333,6 +1340,22 @@ mod tests {
         for (samples, frames) in [(16000, 100), (16159, 100), (160, 1), (159, 0)] {
             let mel = get_logmel(&vec![0.0f32; samples], &args, &Device::Cpu).unwrap();
             assert_eq!(mel.dims3().unwrap(), (1, frames, 80), "{samples} samples");
+        }
+    }
+
+    /// A constant band has zero variance and normalizes to exactly 0, where
+    /// NeMo gives a length-dependent float32 rounding artifact.
+    #[test]
+    fn get_logmel_constant_bands_are_zero() {
+        let args: PreprocessArgs = serde_json::from_value(preprocessor_json()).unwrap();
+        for normalize in [Normalize::PerFeature, Normalize::AllFeatures] {
+            let args = PreprocessArgs {
+                normalize,
+                ..args.clone()
+            };
+            let mel = get_logmel(&vec![0.0f32; 32000], &args, &Device::Cpu).unwrap();
+            let values = mel.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert!(values.iter().all(|&v| v == 0.0), "{normalize:?}");
         }
     }
 
