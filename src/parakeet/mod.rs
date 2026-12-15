@@ -16,6 +16,7 @@ mod rnnt;
 mod streaming;
 mod tdt;
 mod tokenizer;
+mod weights;
 
 // Transcription output, and the sentence-splitting rules that shape it.
 pub use alignment::{AlignedResult, AlignedSentence, AlignedToken, SentenceConfig};
@@ -30,4 +31,5 @@ pub use tdt::Beam;
 // Model loading and inference.
 pub use model::{Architecture, ParakeetModel, from_config_value, parse_config};
 // Incremental transcription with an encoder cache.
-pub use streaming::{StreamingAttention, StreamingConfig, StreamingParakeet};
+pub use streaming::{StreamingAttention, StreamingConfig, StreamingOutput, StreamingParakeet};
+pub use weights::{load_safetensors, validate_safetensors_shard};

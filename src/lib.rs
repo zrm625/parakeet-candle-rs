@@ -17,13 +17,16 @@
 //! - [`ParakeetModel::stream`](parakeet::ParakeetModel::stream) returns a
 //!   [`StreamingParakeet`](parakeet::StreamingParakeet) for incremental
 //!   transcription with a rotating encoder cache.
+//!   [`ParakeetModel::stream_quality`](parakeet::ParakeetModel::stream_quality)
+//!   buffers one-second updates with more lookahead.
 //!
 //! # Logging
 //!
 //! The crate never writes to stdout or stderr. Decoders report their
 //! internals through the [`log`](https://docs.rs/log) crate: beam search
 //! summaries at `debug` level, and each greedy TDT step at `trace` level.
-//! Install a logger such as `env_logger` to see them.
+//! Chunking traces include complete transcript windows and token timings.
+//! Enable tracing only on audio whose contents you can log.
 //!
 //! # Example
 //!
@@ -31,19 +34,16 @@
 //! `Cargo.toml` does: `candle = { package = "candle-core", version = "0.11" }`.
 //!
 //! ```no_run
-//! use candle::{DType, Device};
-//! use candle_nn::VarBuilder;
+//! use candle::Device;
 //! use parakeet_candle_rs::parakeet::{
-//!     Chunking, DecodingConfig, UndecodablePackets, from_config_value, parse_config,
+//!     Chunking, DecodingConfig, UndecodablePackets, from_config_value, load_safetensors, parse_config,
 //! };
 //!
 //! # fn main() -> anyhow::Result<()> {
 //! let device = Device::Cpu;
 //! let config = parse_config(&std::fs::read_to_string("config.json")?)?;
-//! // SAFETY: the weights file is not modified while it is memory-mapped.
-//! let vb = unsafe {
-//!     VarBuilder::from_mmaped_safetensors(&["model.safetensors"], DType::F32, &device)?
-//! };
+//! // SAFETY: the checkpoint stays unchanged while the builder can map it.
+//! let vb = unsafe { load_safetensors(&["model.safetensors"], &device)? };
 //! let model = from_config_value(config, vb)?;
 //!
 //! let result = model.transcribe(

@@ -136,12 +136,12 @@ fn temp_path(name: &str) -> PathBuf {
     dir.join(name)
 }
 
-/// Transcribes `path` on all three file paths, with the results of each.
+/// Transcribes `path` on all file paths, including both opt-in policies.
 fn try_transcribe_all(
     model: &ParakeetModel,
     path: &Path,
     undecodable: UndecodablePackets,
-) -> [(&'static str, candle::Result<AlignedResult>); 3] {
+) -> [(&'static str, candle::Result<AlignedResult>); 5] {
     let config = DecodingConfig::default();
     let chunking = Chunking::new(1.0, 0.25).unwrap();
     [
@@ -156,6 +156,20 @@ fn try_transcribe_all(
         (
             "transcribe_file_streaming",
             model.transcribe_file_streaming(path, &config, chunking, undecodable, |_| Ok(())),
+        ),
+        (
+            "chunked transcribe with recovery",
+            model.transcribe(path, &config, Some(chunking.with_recovery()), undecodable),
+        ),
+        (
+            "streamed transcribe with pause splitting",
+            model.transcribe_file_streaming(
+                path,
+                &config,
+                chunking.with_pause_splitting(),
+                undecodable,
+                |_| Ok(()),
+            ),
         ),
     ]
 }

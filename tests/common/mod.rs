@@ -14,6 +14,18 @@ pub fn fixture_dir() -> PathBuf {
 /// Loads `model_id` from the Hugging Face Hub at `revision`, downloading it
 /// on first use.
 pub fn load_pinned_model(model_id: &str, revision: &str) -> ParakeetModel {
+    load_pinned_model_with(model_id, revision, |weights| {
+        // SAFETY: The Hub cache file is not modified while mapped.
+        unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, &Device::Cpu) }
+            .unwrap()
+    })
+}
+
+pub fn load_pinned_model_with(
+    model_id: &str,
+    revision: &str,
+    open: impl FnOnce(PathBuf) -> VarBuilder<'static>,
+) -> ParakeetModel {
     let api = HFClientSync::new().unwrap();
     let (owner, name) = split_id(model_id);
     let repo = api.model(owner, name);
@@ -25,10 +37,7 @@ pub fn load_pinned_model(model_id: &str, revision: &str) -> ParakeetModel {
             .unwrap_or_else(|e| panic!("download {model_id} {filename}: {e}"))
     };
     let config = parse_config(&std::fs::read_to_string(fetch("config.json")).unwrap()).unwrap();
-    let weights = fetch("model.safetensors");
-    // SAFETY: the Hub cache file is not modified while mapped.
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DType::F32, &Device::Cpu) }
-        .unwrap();
+    let vb = open(fetch("model.safetensors"));
     from_config_value(config, vb).unwrap_or_else(|e| panic!("load {model_id}: {e}"))
 }
 
