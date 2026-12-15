@@ -4,9 +4,7 @@ use std::path::Path;
 use candle::{Device, Result, Tensor};
 use candle_nn::VarBuilder;
 
-use crate::parakeet::alignment::{
-    AlignedResult, SentenceConfig, sentences_to_result, tokens_to_sentences,
-};
+use crate::parakeet::alignment::{AlignedResult, SentenceConfig, into_sentences};
 use crate::parakeet::audio::{AudioReader, PreprocessArgs, UndecodablePackets, get_logmel};
 use crate::parakeet::chunking::{self, ChunkProgress, Chunking};
 use crate::parakeet::conformer::{Conformer, ConformerArgs};
@@ -377,10 +375,7 @@ impl ParakeetModel {
                     &DecoderState::default(),
                     config,
                 )?;
-                Ok(sentences_to_result(&tokens_to_sentences(
-                    &tokens,
-                    &config.sentence,
-                )))
+                Ok(AlignedResult::new(into_sentences(tokens, &config.sentence)))
             })
             .collect()
     }
@@ -397,7 +392,7 @@ impl ParakeetModel {
             samples.len() as f64 / sample_rate as f64
         );
         if samples.len() < self.preprocessor.hop_length() {
-            return Ok(sentences_to_result(&[]));
+            return Ok(AlignedResult::new(Vec::new()));
         }
         let mel = get_logmel(samples, &self.preprocessor, &self.device)?;
         Ok(self.generate(&mel, config)?.swap_remove(0))
@@ -405,8 +400,8 @@ impl ParakeetModel {
 
     /// Transcribes an audio file, loading it fully into memory.
     ///
-    /// With `chunking`, audio longer than one window is decoded in
-    /// overlapping windows whose tokens are merged. The windows are checked
+    /// With `chunking`, audio is decoded in windows whose tokens are
+    /// merged according to the policy in [`Chunking`]. The windows are checked
     /// against the model's sample rate and hop before the file is read.
     ///
     /// A file with less than one hop of audio, including an empty file,
@@ -441,8 +436,8 @@ impl ParakeetModel {
         Ok(result.with_replaced_packets(reader.replaced_packets()))
     }
 
-    /// Transcribes an audio file in overlapping windows, reading it
-    /// incrementally so that at most one window is held in memory.
+    /// Transcribes an audio file in windows, reading it incrementally.
+    /// The input buffer is bounded by the configured window duration.
     ///
     /// `on_progress` receives tokens as they become final, which lets a
     /// caller print a transcript progressively: joining every

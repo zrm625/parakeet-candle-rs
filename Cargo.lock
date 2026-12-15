@@ -2459,17 +2459,21 @@ dependencies = [
  "accelerate-src",
  "anyhow",
  "audioadapter-buffers",
+ "bytemuck",
  "candle-core",
  "candle-nn",
  "clap",
  "hf-hub",
  "intel-mkl-src",
  "log",
+ "rayon",
  "realfft",
  "rubato",
+ "safetensors",
  "serde",
  "serde_json",
  "symphonia",
+ "tempfile",
 ]
 
 [[package]]

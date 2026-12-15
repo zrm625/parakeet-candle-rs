@@ -2,9 +2,7 @@
 
 use candle::Result;
 
-use crate::parakeet::alignment::{
-    AlignedResult, AlignedToken, sentences_to_result, tokens_to_sentences,
-};
+use crate::parakeet::alignment::{AlignedResult, AlignedToken, into_sentences};
 use crate::parakeet::audio::get_logmel;
 use crate::parakeet::cache::RotatingConformerCache;
 use crate::parakeet::conformer::LocalContext;
@@ -44,6 +42,45 @@ pub enum StreamingAttention {
     ModelDefault,
 }
 
+/// Which tokens a [quality stream](ParakeetModel::stream_quality) decodes
+/// before the end of the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamingOutput {
+    /// Include a provisional transcript of the lookahead in each update.
+    WithDrafts,
+    /// Skip provisional decoding. Updates contain only finalized tokens.
+    FinalOnly,
+}
+
+impl ParakeetModel {
+    /// Starts a stream that trades later updates for more context.
+    ///
+    /// The stream processes one second of audio at a time regardless of how
+    /// the caller splits it. It uses local attention with 128 past frames,
+    /// 24 future frames, and depth 1. For TDT 0.6B v3, 24 frames represent
+    /// 1.92 seconds. The first update can contain drafts, but no final tokens.
+    /// Use [`Self::stream`] for updates on every call or to set the context.
+    ///
+    /// Call [`StreamingParakeet::finalize`] to decode the remaining audio,
+    /// including a partial second. Both output modes finalize the same frames.
+    pub fn stream_quality(
+        &self,
+        decoding: DecodingConfig,
+        output: StreamingOutput,
+    ) -> Result<StreamingParakeet<'_>> {
+        let config = StreamingConfig {
+            left_context: 128,
+            right_context: 24,
+            depth: 1,
+            attention: StreamingAttention::Local,
+        };
+        let mut stream = self.stream(config, decoding)?;
+        stream.samples_until_update = Some(self.sample_rate());
+        stream.output = output;
+        Ok(stream)
+    }
+}
+
 /// Incremental transcription session that borrows a [`ParakeetModel`].
 ///
 /// Feed audio with [`add_audio`](Self::add_audio), read the current text
@@ -54,8 +91,12 @@ pub enum StreamingAttention {
 pub struct StreamingParakeet<'a> {
     model: &'a ParakeetModel,
     cache: Vec<RotatingConformerCache>,
-    /// Raw audio samples pending hop-alignment.
+    /// Raw samples waiting for the next update or a complete hop.
     audio_buffer: Vec<f32>,
+    /// For one-second updates, count new samples independently of the
+    /// residual samples in `audio_buffer` when a hop doesn't divide a second.
+    samples_until_update: Option<usize>,
+    output: StreamingOutput,
     /// Samples passed to `add_audio` so far.
     received: usize,
     /// Raw audio samples for the carryover mel region (re-encoded with new context).
@@ -116,6 +157,8 @@ impl<'a> StreamingParakeet<'a> {
             model,
             cache,
             audio_buffer: Vec::new(),
+            samples_until_update: None,
+            output: StreamingOutput::WithDrafts,
             received: 0,
             audio_carryover: Vec::new(),
             carryover_skip: 0,
@@ -131,8 +174,9 @@ impl<'a> StreamingParakeet<'a> {
         })
     }
 
-    /// Appends `audio` to the stream and decodes as much of it as fills
-    /// whole encoder frames. The rest waits for the next call, or for
+    /// Appends `audio` and decodes whole encoder frames. A
+    /// [quality stream](ParakeetModel::stream_quality) updates once per
+    /// complete second. Any remainder waits for the next call or for
     /// [`finalize`](Self::finalize).
     ///
     /// `audio` must be mono `f32` samples at the model's
@@ -140,21 +184,31 @@ impl<'a> StreamingParakeet<'a> {
     /// passed before. Mix multichannel audio down and resample it first;
     /// [`AudioReader`](crate::parakeet::AudioReader) does both for files.
     /// Audio at another rate gives a wrong transcript without an error.
-    pub fn add_audio(&mut self, audio: &[f32]) -> Result<()> {
-        self.audio_buffer.extend_from_slice(audio);
+    pub fn add_audio(&mut self, mut audio: &[f32]) -> Result<()> {
         self.received = self.received.saturating_add(audio.len());
-        self.decode_pending(Pending::KeepLookahead)
+        let Some(mut remaining) = self.samples_until_update else {
+            self.audio_buffer.extend_from_slice(audio);
+            return self.decode_pending(Pending::KeepLookahead);
+        };
+        while let Some((batch, tail)) = audio.split_at_checked(remaining) {
+            self.audio_buffer.extend_from_slice(batch);
+            self.decode_pending(Pending::KeepLookahead)?;
+            remaining = self.model.sample_rate();
+            audio = tail;
+        }
+        self.audio_buffer.extend_from_slice(audio);
+        self.samples_until_update = Some(remaining - audio.len());
+        Ok(())
     }
 
-    /// The transcript so far: the finalized tokens followed by the current
-    /// draft.
+    /// The finalized tokens followed by the current draft, if requested.
     pub fn result(&self) -> AlignedResult {
-        let mut tokens = self.finalized_tokens.clone();
-        tokens.extend(self.draft_tokens.clone());
-        sentences_to_result(&tokens_to_sentences(
-            &tokens,
-            &self.decoding_config.sentence,
-        ))
+        let tokens = self
+            .finalized_tokens
+            .iter()
+            .chain(&self.draft_tokens)
+            .cloned();
+        AlignedResult::new(into_sentences(tokens, &self.decoding_config.sentence))
     }
 
     /// Ends the stream and returns the final transcript.
@@ -171,7 +225,11 @@ impl<'a> StreamingParakeet<'a> {
         if self.received >= self.model.preprocessor.hop_length() {
             self.decode_pending(Pending::Flush)?;
         }
-        Ok(self.result())
+        let tokens = self.finalized_tokens.into_iter().chain(self.draft_tokens);
+        Ok(AlignedResult::new(into_sentences(
+            tokens,
+            &self.decoding_config.sentence,
+        )))
     }
 
     /// The number of tokens that later audio can no longer change.
@@ -202,6 +260,16 @@ impl<'a> StreamingParakeet<'a> {
         let mut full_audio = std::mem::take(&mut self.audio_carryover);
         full_audio.extend_from_slice(&self.audio_buffer[..usable]);
         self.audio_buffer.drain(0..usable);
+
+        // While the entire first window fits in the lookahead, the encoder
+        // would populate neither the cache nor any finalized features.
+        if !flush
+            && self.output == StreamingOutput::FinalOnly
+            && full_audio.len() / hop / subsampling <= self.lookahead
+        {
+            self.audio_carryover = full_audio;
+            return Ok(());
+        }
 
         // Drop the mel frames that only exist to give the carryover frames
         // real audio on their left (see below).
@@ -264,10 +332,6 @@ impl<'a> StreamingParakeet<'a> {
         let config = &self.decoding_config;
         let finalized_features =
             features.narrow(1, frames.committed - frames.start, finalized_length)?;
-        let draft_features =
-            features.narrow(1, frames.draft - frames.start, frames.end - frames.draft)?;
-        // The draft ends the utterance as far as it is known, so it holds
-        // any token the decoder keeps open after the finalized frames.
         let (mut finalized, mut draft) = if flush {
             // A flush keeps no lookahead, so the draft is empty.
             let finalized = decode_last_window(decoder, &finalized_features, &self.state, config)?;
@@ -278,7 +342,19 @@ impl<'a> StreamingParakeet<'a> {
             if finalized.is_empty() {
                 state.forget_last_token();
             }
-            let draft = decode_last_window(decoder, &draft_features, &state, config)?;
+            let draft = match self.output {
+                StreamingOutput::WithDrafts => {
+                    // The draft includes any token the decoder keeps open
+                    // after the finalized frames, without changing the state.
+                    let draft_features = features.narrow(
+                        1,
+                        frames.draft - frames.start,
+                        frames.end - frames.draft,
+                    )?;
+                    decode_last_window(decoder, &draft_features, &state, config)?
+                }
+                StreamingOutput::FinalOnly => Vec::new(),
+            };
             self.state = state;
             (finalized, draft)
         };

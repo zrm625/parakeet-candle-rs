@@ -166,6 +166,10 @@ pub struct AlignedResult {
     text: String,
     sentences: Vec<AlignedSentence>,
     replaced_packets: usize,
+    #[serde(skip)]
+    recovery_attempts: usize,
+    #[serde(skip)]
+    unresolved_gaps: usize,
 }
 
 impl AlignedResult {
@@ -178,7 +182,28 @@ impl AlignedResult {
             text: text.trim().to_string(),
             sentences,
             replaced_packets: 0,
+            recovery_attempts: 0,
+            unresolved_gaps: 0,
         }
+    }
+
+    /// Number of extra decodes triggered by suspected missing speech.
+    #[must_use]
+    pub fn recovery_attempts(&self) -> usize {
+        self.recovery_attempts
+    }
+
+    /// Number of retried gaps where we kept the original tokens because
+    /// the new decode lacked coverage or disagreed with its neighbors.
+    #[must_use]
+    pub fn unresolved_gaps(&self) -> usize {
+        self.unresolved_gaps
+    }
+
+    pub(crate) fn with_recovery_stats(mut self, attempts: usize, unresolved: usize) -> Self {
+        self.recovery_attempts = attempts;
+        self.unresolved_gaps = unresolved;
+        self
     }
 
     /// Records that `count` undecodable packets of the input file were
@@ -210,10 +235,12 @@ impl AlignedResult {
     }
 
     pub fn tokens(&self) -> Vec<AlignedToken> {
-        self.sentences
-            .iter()
-            .flat_map(|s| s.tokens.clone())
-            .collect()
+        self.iter_tokens().cloned().collect()
+    }
+
+    /// Moves a decoded window's tokens into the merger without cloning their text.
+    pub(crate) fn into_tokens(self) -> Vec<AlignedToken> {
+        self.sentences.into_iter().flat_map(|s| s.tokens).collect()
     }
 
     /// Iterate over all tokens without cloning. Prefer this over `tokens()`
@@ -230,6 +257,15 @@ pub struct SentenceConfig {
     pub max_duration: Option<f64>,
 }
 
+#[cfg(test)]
+#[must_use]
+pub(crate) fn tokens_to_sentences(
+    tokens: &[AlignedToken],
+    config: &SentenceConfig,
+) -> Vec<AlignedSentence> {
+    into_sentences(tokens.iter().cloned(), config)
+}
+
 /// Groups tokens into sentences, splitting in input order. Each sentence then
 /// sorts its own tokens by start time and builds its text from them; see
 /// [`AlignedSentence`].
@@ -238,83 +274,45 @@ pub struct SentenceConfig {
 /// or `。`, or a `.` followed by a new word or the end of input. It also ends
 /// when a limit in `config` is reached: word count, a silence gap before the
 /// next token, or sentence duration.
-#[must_use]
-pub fn tokens_to_sentences(
-    tokens: &[AlignedToken],
+/// Takes ownership of decoded tokens so the final transcript can reuse their text.
+pub(crate) fn into_sentences(
+    tokens: impl IntoIterator<Item = AlignedToken>,
     config: &SentenceConfig,
 ) -> Vec<AlignedSentence> {
+    let mut tokens = tokens.into_iter().peekable();
     let mut sentences = Vec::new();
-    let mut current_tokens: Vec<AlignedToken> = Vec::new();
+    let mut current: Vec<AlignedToken> = Vec::new();
+    let mut words = 0;
 
-    for (idx, token) in tokens.iter().enumerate() {
-        current_tokens.push(token.clone());
-
-        let is_punctuation = token.text.contains('!')
-            || token.text.contains('?')
-            || token.text.contains('。')
-            || token.text.contains('？')
-            || token.text.contains('！')
-            || (token.text.contains('.')
-                && (idx == tokens.len() - 1
-                    || tokens
-                        .get(idx + 1)
-                        .map(|t| t.text.contains(' '))
-                        .unwrap_or(false)));
-
-        let is_word_limit = if let Some(max_words) = config.max_words {
-            if idx != tokens.len() - 1 {
-                let words_in_current = current_tokens
-                    .iter()
-                    .filter(|t| t.text.contains(' '))
-                    .count();
-                let next_is_word = tokens
-                    .get(idx + 1)
-                    .map(|t| t.text.contains(' '))
-                    .unwrap_or(false);
-                words_in_current + if next_is_word { 1 } else { 0 } > max_words
-            } else {
-                false
-            }
+    while let Some(token) = tokens.next() {
+        let next = tokens.peek();
+        let is_punctuation = token.text.contains(['!', '?', '。', '？', '！'])
+            || (token.text.contains('.') && next.is_none_or(|t| t.text.contains(' ')));
+        let is_word_limit = if let Some(max) = config.max_words {
+            words += usize::from(token.text.contains(' '));
+            next.is_some_and(|t| words + usize::from(t.text.contains(' ')) > max)
         } else {
             false
         };
+        let is_long_silence = config
+            .silence_gap
+            .is_some_and(|gap| next.is_some_and(|t| t.start - token.end >= gap));
+        let is_over_duration = config.max_duration.is_some_and(|max| {
+            let start = current.first().map_or(token.start, |t| t.start);
+            token.end - start >= max
+        });
 
-        let is_long_silence = if let Some(gap) = config.silence_gap {
-            if idx != tokens.len() - 1 {
-                tokens[idx + 1].start - token.end >= gap
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        let is_over_duration = if let Some(max_dur) = config.max_duration {
-            let start_time = current_tokens
-                .first()
-                .map(|t| t.start)
-                .unwrap_or(token.start);
-            token.end - start_time >= max_dur
-        } else {
-            false
-        };
-
+        current.push(token);
         if is_punctuation || is_word_limit || is_long_silence || is_over_duration {
-            sentences.push(AlignedSentence::new(std::mem::take(&mut current_tokens)));
+            sentences.push(AlignedSentence::new(std::mem::take(&mut current)));
+            words = 0;
         }
     }
 
-    if !current_tokens.is_empty() {
-        sentences.push(AlignedSentence::new(current_tokens));
+    if !current.is_empty() {
+        sentences.push(AlignedSentence::new(current));
     }
-
     sentences
-}
-
-/// Builds an [`AlignedResult`] whose text is the sentences' text joined in order.
-#[must_use]
-pub fn sentences_to_result(sentences: &[AlignedSentence]) -> AlignedResult {
-    AlignedResult::new(sentences.to_vec())
 }
 
 /// Merges the tokens of two overlapping audio chunks, `a` followed by `b`.
@@ -326,9 +324,10 @@ pub fn sentences_to_result(sentences: &[AlignedSentence]) -> AlignedResult {
 /// their start times differ by less than half of it.
 ///
 /// Keeps `a` up to the longest contiguous run of matching tokens in the
-/// overlap, then continues with `b`. If that run covers fewer than half of
-/// `a`'s overlap tokens, uses the longest common subsequence instead. If
-/// every token in `a` ends by the earliest start in `b`, concatenates them.
+/// overlap, then continues with `b`. A prefix of `b` that fills an uncovered
+/// gap before the run can also survive (see [`splice`]). If that run covers
+/// fewer than half of `a`'s overlap tokens, uses the longest common subsequence
+/// instead. If every token in `a` ends by the earliest start in `b`, concatenates them.
 /// If either overlap region has fewer than two tokens, or no tokens match,
 /// cuts at the midpoint between the latest end in `a` and the earliest start
 /// in `b`: tokens that start before the cut come from `a`, the rest from `b`.
@@ -404,16 +403,74 @@ fn tokens_match(x: &AlignedToken, y: &AlignedToken, overlap_duration: f64) -> bo
     x.id == y.id && (x.start - y.start).abs() < overlap_duration / 2.0
 }
 
+/// Finds the first pair after a gap in `a` filled by the start of `b`.
+/// Ordinary matching can pair short words or punctuation several seconds
+/// apart. Ignore such pairs before the gap only if the windows agree on
+/// two consecutive tokens at the same time where `a` resumes.
+fn prefix_in_gap(
+    a: &[AlignedToken],
+    b: &[AlignedToken],
+    pairs: &[(usize, usize)],
+) -> Option<usize> {
+    // A small shift between windows can make already matched speech look
+    // uncovered. Never copy the start of b if it's already a match.
+    if pairs.first()?.1 == 0 {
+        return None;
+    }
+    let start = b[0].start;
+    let k = pairs.iter().position(|&(i, _)| a[i].start >= start)?;
+    let (i, j) = pairs[k];
+    let same_time = |x: &AlignedToken, y: &AlignedToken| {
+        x.start == y.start || x.start.max(y.start) < x.end.min(y.end)
+    };
+    if pairs.get(k + 1) != Some(&(i + 1, j + 1))
+        || !same_time(&a[i], &b[j])
+        || !same_time(&a[i + 1], &b[j + 1])
+    {
+        return None;
+    }
+
+    // The longest run can omit a matching token right at the left edge.
+    // Treat a repeat within one token duration of that edge as ambiguous.
+    if a[..i].last().is_some_and(|t| {
+        b[..j]
+            .iter()
+            .any(|u| t.id == u.id && u.start - t.end < u.duration.max(t.duration))
+    }) {
+        return None;
+    }
+
+    // Copy only whole words, in order, entirely between the earlier tokens
+    // and the first match. A token straddling either edge rules out a repair.
+    let end = a[i].start;
+    if !b[0].text.starts_with(' ')
+        || !b[j].text.starts_with(' ')
+        || !b[..=j].is_sorted_by(|x, y| x.start <= y.start)
+        || a[..i].iter().any(|t| t.end >= start)
+        || a[i..].iter().any(|t| t.start < end)
+        || b[..j].iter().any(|t| t.end > end)
+    {
+        return None;
+    }
+    Some(k)
+}
+
 /// Joins `a` and `b` at `pairs`, matching indices into `a` and `b` that
 /// increase on both sides.
 ///
-/// Keeps `a` before the first pair and `b` after the last. Between two pairs
-/// it keeps whichever side has more tokens, preferring `a` on a tie.
+/// Keeps `a` before the first pair, plus the prefix of `b` if it fills a
+/// gap. Between pairs it keeps whichever side has more tokens, preferring
+/// `a` on a tie. After the last pair it keeps `b`.
 fn splice(a: &[AlignedToken], b: &[AlignedToken], pairs: &[(usize, usize)]) -> Vec<AlignedToken> {
-    let (Some(&(first_a, _)), Some(&(_, last_b))) = (pairs.first(), pairs.last()) else {
+    let gap = prefix_in_gap(a, b, pairs);
+    let pairs = &pairs[gap.unwrap_or(0)..];
+    let (Some(&(first_a, first_b)), Some(&(_, last_b))) = (pairs.first(), pairs.last()) else {
         unreachable!("splice needs at least one matching pair");
     };
     let mut result = a[..first_a].to_vec();
+    if gap.is_some() {
+        result.extend_from_slice(&b[..first_b]);
+    }
     for (k, &(idx_a, idx_b)) in pairs.iter().enumerate() {
         result.push(a[idx_a].clone());
         if let Some(&(next_a, next_b)) = pairs.get(k + 1) {
@@ -556,7 +613,7 @@ mod tests {
         let ids: Vec<usize> = sentences[0].tokens().iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![0, 1]);
 
-        let result = sentences_to_result(&sentences);
+        let result = AlignedResult::new(sentences);
         let joined: String = result.iter_tokens().map(|t| t.text()).collect();
         assert_eq!(result.text(), joined.trim());
     }
@@ -603,10 +660,28 @@ mod tests {
             ..Default::default()
         };
         let sentences = tokens_to_sentences(&tokens, &config);
-        assert!(
-            sentences.len() >= 2,
-            "expected >=2 sentences for max_words=2"
-        );
+        let texts: Vec<_> = sentences.iter().map(AlignedSentence::text).collect();
+        assert_eq!(texts, [" a b", " c d"]);
+    }
+
+    #[test]
+    fn into_sentences_splits_at_duration_and_silence_without_cloning_text() {
+        let tokens = [
+            tok(0, " start", 0.0, 0.25),
+            tok(1, "ed", 0.25, 0.25),
+            tok(2, " here", 0.5, 0.25),
+            tok(3, " again", 2.0, 0.25),
+        ];
+        let first = tokens[0].text.as_ptr();
+        let config = SentenceConfig {
+            max_duration: Some(0.5),
+            silence_gap: Some(1.0),
+            ..Default::default()
+        };
+        let sentences = into_sentences(tokens, &config);
+        let texts: Vec<_> = sentences.iter().map(AlignedSentence::text).collect();
+        assert_eq!(texts, [" started", " here", " again"]);
+        assert_eq!(sentences[0].tokens[0].text.as_ptr(), first);
     }
 
     #[test]
@@ -783,24 +858,155 @@ mod tests {
     }
 
     #[test]
+    fn merge_restores_prefix_despite_earlier_false_matches() {
+        // Clean 0. The 45 s window resumes only at "Better". The 60 s
+        // window fills the gap. With 15 s of overlap, "the" and "." both
+        // match other occurrences at least four seconds earlier.
+        let mut a = vec![
+            tok(506, " the", 57.44, 0.16),
+            tok(1, " colour", 57.6, 0.32),
+            tok(2, " of", 57.92, 0.24),
+            tok(3, " its", 58.16, 0.32),
+            tok(4, " waters", 58.48, 0.4),
+            tok(7883, ".", 58.88, 0.24),
+            tok(2577, " Bet", 63.88, 0.24),
+            tok(441, "ter", 64.12, 0.24),
+            tok(1455, " go", 64.36, 0.24),
+        ];
+        let b = vec![
+            AlignedToken::new(427, " re".into(), 60.24, 0.08, 0.73),
+            tok(319, "ad", 60.32, 0.08),
+            tok(869, " it", 60.4, 0.16),
+            tok(1388, " over", 60.56, 0.16),
+            tok(5, " carefully", 60.72, 0.4),
+            tok(618, " as", 61.2, 0.24),
+            tok(506, " the", 61.44, 0.16),
+            tok(6, " text", 61.6, 0.32),
+            tok(7, " must", 61.92, 0.24),
+            tok(555, " be", 62.16, 0.16),
+            tok(8, " absolutely", 62.32, 0.64),
+            tok(9, " correct", 62.96, 0.48),
+            tok(7883, ".", 63.44, 0.08),
+            tok(2577, " Bet", 63.92, 0.24),
+            tok(441, "ter", 64.16, 0.24),
+            tok(1455, " go", 64.4, 0.24),
+            tok(10, ",", 64.64, 0.16),
+        ];
+        let merged = merge_overlapping(&a, &b, 15.0);
+        a.splice(6..6, b[..13].iter().cloned());
+        a.push(b.last().unwrap().clone());
+        let fields = |tokens: &[AlignedToken]| {
+            tokens
+                .iter()
+                .map(|t| (t.id, t.start, t.duration, t.confidence))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields(&merged), fields(&a));
+    }
+
+    #[test]
+    fn merge_keeps_repetitions_in_a_missing_prefix() {
+        let a = [
+            tok(1, " try", 0., 0.5),
+            tok(2, " now", 3., 0.5),
+            tok(3, " please", 3.5, 0.5),
+        ];
+        let b = [
+            tok(4, " again", 1., 0.5),
+            tok(4, " again", 1.5, 0.5),
+            tok(2, " now", 3., 0.5),
+            tok(3, " please", 3.5, 0.5),
+        ];
+        let merged = merge_overlapping(&a, &b, 4.);
+        assert_eq!(
+            merged.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [1, 4, 4, 2, 3]
+        );
+    }
+
+    #[test]
+    fn merge_does_not_repeat_an_already_matched_prefix() {
+        // "again" shifts by slightly more than its duration, so the time
+        // spans alone would suggest a gap before the match on "now please".
+        let a = [
+            tok(1, " again", 0.8, 0.16),
+            tok(2, " now", 2., 0.2),
+            tok(3, " please", 2.2, 0.2),
+        ];
+        let b = [tok(1, " again", 1., 0.16), a[1].clone(), a[2].clone()];
+        let merged = merge_overlapping(&a, &b, 2.);
+        assert_eq!(merged.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3]);
+
+        // An extra token can put "again" outside the longest match.
+        let b = [
+            b[0].clone(),
+            tok(4, " and", 1.2, 0.2),
+            a[1].clone(),
+            a[2].clone(),
+        ];
+        let merged = merge_overlapping(&a, &b, 2.);
+        assert_eq!(merged.iter().filter(|t| t.id == 1).count(), 1);
+
+        // A leading determiner can also place a near match second in b.
+        let b = [
+            tok(4, " and", 1., 0.08),
+            tok(1, " again", 1.08, 0.16),
+            a[1].clone(),
+            a[2].clone(),
+        ];
+        let merged = merge_overlapping(&a, &b, 2.);
+        assert_eq!(merged.iter().filter(|t| t.id == 1).count(), 1);
+    }
+
+    #[test]
+    fn merge_leaves_ambiguous_prefixes_out() {
+        let a = [
+            tok(1, " say", 0., 1.),
+            tok(2, " it", 2., 0.2),
+            tok(3, " now", 2.2, 0.2),
+        ];
+        for prefix in [
+            tok(4, " again", 0.9, 0.3), // overlaps earlier speech
+            tok(4, " again", 1.8, 0.3), // straddles the first match
+            tok(4, "ing", 1.5, 0.3),    // partial word
+        ] {
+            let b = [prefix, a[1].clone(), a[2].clone()];
+            let merged = merge_overlapping(&a, &b, 2.);
+            assert_eq!(merged.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3]);
+        }
+
+        // One match, or two several seconds apart, cannot confirm a gap.
+        let prefix = tok(4, " again", 1.5, 0.3);
+        for b in [
+            vec![prefix.clone(), a[1].clone()],
+            vec![prefix, tok(2, " it", 5., 0.2), tok(3, " now", 5.2, 0.2)],
+        ] {
+            let merged = merge_overlapping(&a, &b, 8.);
+            assert!(merged.iter().all(|t| t.id != 4));
+        }
+    }
+
+    #[test]
     fn iter_tokens_matches_tokens() {
         let sentences = vec![
             AlignedSentence::new(vec![tok(0, "Hello.", 0.0, 0.5)]),
             AlignedSentence::new(vec![tok(1, " World.", 1.0, 0.5)]),
         ];
-        let result = sentences_to_result(&sentences);
+        let result = AlignedResult::new(sentences);
         let owned: Vec<usize> = result.tokens().iter().map(|t| t.id).collect();
         let refs: Vec<usize> = result.iter_tokens().map(|t| t.id).collect();
         assert_eq!(owned, refs);
+        let moved: Vec<usize> = result.into_tokens().iter().map(|t| t.id).collect();
+        assert_eq!(moved, refs);
     }
 
     #[test]
-    fn sentences_to_result_concatenates_text() {
+    fn result_concatenates_text() {
         let sentences = vec![
             AlignedSentence::new(vec![tok(0, "Hello.", 0.0, 0.5)]),
             AlignedSentence::new(vec![tok(1, " World.", 1.0, 0.5)]),
         ];
-        let result = sentences_to_result(&sentences);
+        let result = AlignedResult::new(sentences);
         assert_eq!(result.text, "Hello. World.");
     }
 }

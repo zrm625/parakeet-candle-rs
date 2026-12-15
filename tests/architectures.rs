@@ -372,6 +372,43 @@ fn synthetic_tdt_loads_and_decodes() {
 }
 
 #[test]
+fn invalid_attention_dimensions_fail_before_loading_weights() {
+    for (width, heads, expected) in [
+        (D_MODEL, 0, "encoder.n_heads"),
+        (0, 2, "encoder.d_model"),
+        (D_MODEL, 3, "divisible"),
+    ] {
+        let (mut config, _) = synthetic(Architecture::Tdt, true);
+        config["encoder"]["d_model"] = json!(width);
+        config["encoder"]["n_heads"] = json!(heads);
+        // An empty checkpoint fails on the first lookup if validation runs too late.
+        let vb = VarBuilder::from_tensors(HashMap::new(), DType::F32, &Device::Cpu);
+        let err = from_config_value(config, vb).unwrap_err().to_string();
+        assert!(
+            err.contains(expected),
+            "{width} channels, {heads} heads: {err}"
+        );
+    }
+}
+
+#[test]
+fn invalid_optional_encoder_bias_fails_to_load() {
+    for field in [
+        "feed_forward1.linear1.bias",
+        "feed_forward2.linear2.bias",
+        "conv.pointwise_conv1.bias",
+        "conv.depthwise_conv.bias",
+        "conv.pointwise_conv2.bias",
+    ] {
+        let (config, mut tensors) = synthetic(Architecture::Tdt, true);
+        let name = format!("encoder.layers.0.{field}");
+        tensors.push((name.clone(), tensor(&[1.0], &[1])));
+        let err = load(config, tensors).map(drop).unwrap_err().to_string();
+        assert!(err.contains(&name), "{name}: {err}");
+    }
+}
+
+#[test]
 fn synthetic_tdt_ctc_loads_and_decodes() {
     // The CTC head is loaded but not used: hybrid models decode with TDT.
     for mlx_layout in [true, false] {

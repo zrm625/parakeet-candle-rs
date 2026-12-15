@@ -13,7 +13,7 @@ use candle::{DType, Device};
 use candle_nn::VarBuilder;
 use parakeet_candle_rs::parakeet::{
     AlignedResult, DecodingConfig, ParakeetModel, StreamingAttention, StreamingConfig,
-    from_config_value, get_logmel,
+    StreamingOutput, from_config_value, get_logmel,
 };
 use serde_json::json;
 
@@ -181,5 +181,110 @@ fn stream_shorter_than_a_hop_is_empty() {
             assert!(result.text().is_empty(), "{len} samples: {result:?}");
         }
         assert!(!stream(&model, &tone(HOP), HOP).text().is_empty());
+    }
+}
+
+#[test]
+fn quality_stream_updates_each_second_and_only_drafts_on_request() {
+    let model = tdt_model();
+    let sec = model.sample_rate();
+    let audio = tone(2 * sec);
+    for (output, first_count, second_count) in [
+        (StreamingOutput::WithDrafts, 4, 9),
+        (StreamingOutput::FinalOnly, 0, 1),
+    ] {
+        let mut stream = model
+            .stream_quality(DecodingConfig::default(), output)
+            .unwrap();
+        stream.add_audio(&audio[..sec - 1]).unwrap();
+        assert!(stream.result().text().is_empty());
+
+        // One second fills 12 encoder frames, all inside the lookahead.
+        stream.add_audio(&audio[sec - 1..sec]).unwrap();
+        assert_eq!(stream.finalized_count(), 0);
+        assert_eq!(stream.result().iter_tokens().count(), first_count);
+
+        stream.add_audio(&audio[sec..2 * sec - 1]).unwrap();
+        assert_eq!(stream.finalized_count(), 0);
+        assert_eq!(stream.result().iter_tokens().count(), first_count);
+
+        // Two seconds fill 25 frames, just enough to finalize frame 0.
+        stream.add_audio(&audio[2 * sec - 1..]).unwrap();
+        assert_eq!(stream.finalized_count(), 1);
+        assert_eq!(stream.result().iter_tokens().count(), second_count);
+        assert_eq!(
+            tokens(&stream.finalize().unwrap()),
+            tokens(&offline(&model, &audio))
+        );
+    }
+}
+
+#[test]
+fn quality_stream_survives_irregular_feeds_cache_wrap_and_partial_frames() {
+    for model in [tdt_model(), ctc_model()] {
+        let sec = model.sample_rate();
+        // 200 frames exceed the 128 cached frames plus 48 re-encoded ones.
+        // One extra hop and a partial hop are only processed on finalize.
+        let audio = tone(16 * sec + 2 * HOP - 1);
+        let expected = tokens(&offline(&model, &audio));
+        let mut reference = model
+            .stream_quality(DecodingConfig::default(), StreamingOutput::WithDrafts)
+            .unwrap();
+        let mut updates = vec![(0, Vec::new())];
+        let mut seconds = audio.chunks_exact(sec);
+        for chunk in &mut seconds {
+            reference.add_audio(chunk).unwrap();
+            updates.push((reference.finalized_count(), tokens(&reference.result())));
+        }
+        reference.add_audio(seconds.remainder()).unwrap();
+        let reference = reference.finalize().unwrap();
+        assert_eq!(tokens(&reference), expected);
+
+        for output in [StreamingOutput::WithDrafts, StreamingOutput::FinalOnly] {
+            let mut stream = model
+                .stream_quality(DecodingConfig::default(), output)
+                .unwrap();
+            let mut pending = audio.as_slice();
+            for size in [1, 320, sec * 3, 0, 1_637].into_iter().cycle() {
+                let (chunk, rest) = pending.split_at(size.min(pending.len()));
+                stream.add_audio(chunk).unwrap();
+                let seconds_received = (audio.len() - rest.len()) / sec;
+                let (stable, ref with_drafts) = updates[seconds_received];
+                assert_eq!(stream.finalized_count(), stable);
+                let current = tokens(&stream.result());
+                match output {
+                    StreamingOutput::WithDrafts => assert_eq!(&current, with_drafts),
+                    StreamingOutput::FinalOnly => assert_eq!(current, expected[..stable]),
+                }
+                if rest.is_empty() {
+                    break;
+                }
+                pending = rest;
+            }
+            assert_eq!(
+                serde_json::to_value(stream.finalize().unwrap()).unwrap(),
+                serde_json::to_value(&reference).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn quality_stream_finalizes_short_inputs() {
+    let model = tdt_model();
+    let sec = model.sample_rate();
+    for len in [0, HOP - 1, HOP, sec - 1, sec, 2 * sec - 1] {
+        let audio = tone(len);
+        let mut stream = model
+            .stream_quality(DecodingConfig::default(), StreamingOutput::FinalOnly)
+            .unwrap();
+        stream.add_audio(&audio).unwrap();
+        assert_eq!(stream.finalized_count(), 0);
+        let result = stream.finalize().unwrap();
+        if len < HOP {
+            assert!(result.text().is_empty());
+        } else {
+            assert_eq!(tokens(&result), tokens(&offline(&model, &audio)));
+        }
     }
 }

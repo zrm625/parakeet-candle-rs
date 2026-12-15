@@ -34,6 +34,25 @@ pub(crate) struct ConformerArgs {
     pub(crate) att_context_size: Option<Vec<i64>>,
 }
 
+impl ConformerArgs {
+    fn validate_attention_dimensions(&self) -> Result<()> {
+        if self.d_model == 0 {
+            candle::bail!("encoder.d_model must be at least 1, got 0");
+        }
+        if self.n_heads == 0 {
+            candle::bail!("encoder.n_heads must be at least 1, got 0");
+        }
+        if !self.d_model.is_multiple_of(self.n_heads) {
+            candle::bail!(
+                "encoder.d_model ({}) must be divisible by encoder.n_heads ({})",
+                self.d_model,
+                self.n_heads
+            );
+        }
+        Ok(())
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -90,9 +109,12 @@ impl TryFrom<usize> for SubsamplingFactor {
     }
 }
 
-// Treat any load error as a missing tensor so callers can try a fallback.
-fn try_get_tensor<S: Into<candle::Shape>>(vb: &VarBuilder, shape: S, name: &str) -> Option<Tensor> {
-    vb.get(shape, name).ok()
+fn optional_bias(vb: &VarBuilder, name: &str, size: usize) -> Result<Option<Tensor>> {
+    if vb.contains_tensor(name) {
+        vb.get((size,), name).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 fn layer_norm(size: usize, vb: VarBuilder) -> Result<LayerNorm> {
@@ -117,7 +139,7 @@ impl FeedForward {
     fn load(d_model: usize, d_ff: usize, vb: VarBuilder) -> Result<Self> {
         fn load_linear_maybe_bias(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
             let weight = vb.get((out_dim, in_dim), "weight")?;
-            let bias = try_get_tensor(&vb, (out_dim,), "bias");
+            let bias = optional_bias(&vb, "bias", out_dim)?;
             Ok(Linear::new(weight, bias))
         }
 
@@ -182,7 +204,7 @@ impl Convolution {
             args.d_model,
             1,
         )?;
-        let pw1_b = try_get_tensor(&vb, (args.d_model * 2,), "pointwise_conv1.bias");
+        let pw1_b = optional_bias(&vb, "pointwise_conv1.bias", args.d_model * 2)?;
         let pointwise_conv1 = Conv1d::new(pw1_w, pw1_b, cfg_pw);
 
         let dw_w = load_conv1d_weight(
@@ -192,14 +214,14 @@ impl Convolution {
             1,
             args.conv_kernel_size,
         )?;
-        let dw_b = try_get_tensor(&vb, (args.d_model,), "depthwise_conv.bias");
+        let dw_b = optional_bias(&vb, "depthwise_conv.bias", args.d_model)?;
         let depthwise_conv = Conv1d::new(dw_w, dw_b, cfg_dw);
 
         let batch_norm = candle_nn::batch_norm(args.d_model, 1e-5, vb.pp("batch_norm"))?;
 
         let pw2_w =
             load_conv1d_weight(&vb, "pointwise_conv2.weight", args.d_model, args.d_model, 1)?;
-        let pw2_b = try_get_tensor(&vb, (args.d_model,), "pointwise_conv2.bias");
+        let pw2_b = optional_bias(&vb, "pointwise_conv2.bias", args.d_model)?;
         let pointwise_conv2 = Conv1d::new(pw2_w, pw2_b, cfg_pw);
 
         Ok(Self {
@@ -623,6 +645,7 @@ pub(crate) struct Conformer {
 
 impl Conformer {
     pub(crate) fn load(args: ConformerArgs, vb: VarBuilder) -> Result<Self> {
+        args.validate_attention_dimensions()?;
         let device = vb.device().clone();
         let attention = SelfAttentionKind::from_config(
             &args.self_attention_model,
@@ -742,6 +765,23 @@ impl Conformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_forward_loads_each_bias_only_if_present() {
+        let device = &candle::Device::Cpu;
+        let weights = [
+            ("linear1.weight", Tensor::zeros((4, 2), DType::F32, device)),
+            ("linear1.bias", Tensor::zeros(4, DType::F32, device)),
+            ("linear2.weight", Tensor::zeros((2, 4), DType::F32, device)),
+        ]
+        .into_iter()
+        .map(|(name, tensor)| (name.to_string(), tensor.unwrap()))
+        .collect();
+        let vb = VarBuilder::from_tensors(weights, DType::F32, device);
+        let ff = FeedForward::load(2, 4, vb).unwrap();
+        assert!(ff.linear1.bias().is_some());
+        assert!(ff.linear2.bias().is_none());
+    }
 
     #[test]
     fn attention_kind_parses_known_names() {

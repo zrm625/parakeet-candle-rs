@@ -4,7 +4,7 @@ extern crate accelerate_src;
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,8 @@ use clap::{CommandFactory, Parser};
 use hf_hub::{HFClientSync, HFRepositorySync, RepoTypeModel, split_id};
 use parakeet_candle_rs::parakeet::{
     AlignedResult, AlignedSentence, AlignedToken, Architecture, Beam, ChunkProgress, Chunking,
-    Decoding, DecodingConfig, Greedy, UndecodablePackets, from_config_value, parse_config,
+    Decoding, DecodingConfig, Greedy, UndecodablePackets, from_config_value, load_safetensors,
+    parse_config, validate_safetensors_shard,
 };
 
 use candle::utils::{cuda_is_available, metal_is_available};
@@ -33,6 +34,16 @@ enum OutputFormat {
     Srt,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum StreamPolicy {
+    /// Use fixed overlapping windows (default).
+    Fixed,
+    /// Retry likely gaps in the fixed windows.
+    Recover,
+    /// Split at clear pauses when possible and retry likely gaps.
+    Pauses,
+}
+
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Parakeet ASR on Candle", long_about = None)]
 struct Args {
@@ -43,6 +54,10 @@ struct Args {
     /// Hugging Face model id.
     #[arg(long, default_value = "mlx-community/parakeet-tdt-0.6b-v3")]
     model_id: String,
+
+    /// Force memory-mapped loading. Unix CPUs read float32 weights directly by default.
+    #[arg(long)]
+    mmap: bool,
 
     /// Input audio file path.
     #[arg(long)]
@@ -78,9 +93,13 @@ struct Args {
     #[arg(long, default_value_t = false, conflicts_with = "chunk_duration")]
     stream: bool,
 
+    /// Select how --stream handles window boundaries [default: fixed].
+    #[arg(long, value_enum, requires = "stream")]
+    stream_policy: Option<StreamPolicy>,
+
     /// Audio chunk duration in seconds per streaming iteration (minimum 5).
-    /// Consecutive chunks overlap by min(15, chunk / 2) seconds; --overlap-duration
-    /// does not apply to --stream.
+    /// Fixed windows overlap by min(15, chunk / 2) seconds. Windows split at
+    /// pauses do not overlap. --overlap-duration does not apply to --stream.
     #[arg(long, default_value_t = 30.0, value_parser = parse_positive_secs)]
     stream_chunk_secs: f64,
 
@@ -141,9 +160,12 @@ impl Mode {
             // --overlap-duration does not apply.
             (true, _, _) => {
                 let (chunk, overlap) = stream_window(args.stream_chunk_secs);
-                Chunking::new(chunk, overlap)
-                    .map(Mode::Stream)
-                    .map_err(invalid)
+                let fixed = Chunking::new(chunk, overlap).map_err(invalid)?;
+                Ok(Mode::Stream(match args.stream_policy {
+                    None | Some(StreamPolicy::Fixed) => fixed,
+                    Some(StreamPolicy::Recover) => fixed.with_recovery(),
+                    Some(StreamPolicy::Pauses) => fixed.with_pause_splitting(),
+                }))
             }
             (false, Some(chunk), overlap) => {
                 Chunking::new(chunk, overlap.unwrap_or(DEFAULT_OVERLAP_SECS))
@@ -230,7 +252,11 @@ struct DebugLogger(Arc<DebugOutput>);
 
 impl log::Log for DebugLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
+        // The benchmark's merge traces contain entire token windows. Keep
+        // the existing decoder traces without serializing these for --debug.
         metadata.target().starts_with(env!("CARGO_CRATE_NAME"))
+            && !(metadata.level() == log::Level::Trace
+                && metadata.target() == concat!(env!("CARGO_CRATE_NAME"), "::parakeet::chunking"))
     }
 
     fn log(&self, record: &log::Record) {
@@ -281,35 +307,90 @@ fn device(cpu: bool) -> Result<Device> {
     }
 }
 
-fn hub_file(repo: &HFRepositorySync<RepoTypeModel>, filename: &str) -> hf_hub::HFResult<PathBuf> {
-    repo.download_file()
-        .filename(filename)
-        .local_files_only(true)
-        .send()
-        .or_else(|_| repo.download_file().filename(filename).send())
+/// Check every compatible layout in the cache before trying a download.
+/// In particular, a cached single file needs no Hub request for an index.
+fn first_available<'a>(
+    names: &[&'a str],
+    offline: bool,
+    mut fetch: impl FnMut(&str, bool) -> Result<PathBuf>,
+) -> Result<(&'a str, PathBuf)> {
+    let mut error = None;
+    for local in [true, false] {
+        if !local && offline {
+            break;
+        }
+        for &name in names {
+            match fetch(name, local) {
+                Ok(path) => return Ok((name, path)),
+                Err(e) => error = Some(e),
+            }
+        }
+    }
+    Err(error.unwrap_or_else(|| anyhow::anyhow!("no model filenames supplied")))
+}
+
+fn hub_file<'a>(
+    repo: &HFRepositorySync<RepoTypeModel>,
+    names: &[&'a str],
+) -> Result<(&'a str, PathBuf)> {
+    let offline = std::env::var("HF_HUB_OFFLINE").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    first_available(names, offline, |name, local| {
+        Ok(repo
+            .download_file()
+            .filename(name)
+            .local_files_only(local)
+            .send()?)
+    })
+}
+
+/// Validate the entire index before requesting any of the referenced files.
+fn weight_shards(index: &serde_json::Value) -> Result<BTreeMap<&str, Vec<&str>>> {
+    let weights = index
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .filter(|map| !map.is_empty())
+        .context("weight_map must be a nonempty object")?;
+    let mut shards = BTreeMap::<_, Vec<_>>::new();
+    for (name, value) in weights {
+        anyhow::ensure!(!name.trim().is_empty(), "empty tensor name in weight_map");
+        let file = value
+            .as_str()
+            .with_context(|| format!("expected a shard filename for tensor {name:?}"))?;
+        // Hub paths are relative to the repository and use forward slashes,
+        // regardless of the host OS. Reject URL escapes and path traversal.
+        anyhow::ensure!(
+            !file.contains(['\\', ':', '?', '#', '%'])
+                && !file.chars().any(char::is_control)
+                && file
+                    .split('/')
+                    .all(|part| !matches!(part.trim(), "" | "." | "..")),
+            "invalid shard path {file:?} for tensor {name:?}"
+        );
+        shards.entry(file).or_default().push(name.as_str());
+    }
+    Ok(shards)
 }
 
 fn hub_load_safetensors(
     repo: &HFRepositorySync<RepoTypeModel>,
     json_path: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let reader = File::open(json_path)?;
-    let json: serde_json::Value = serde_json::from_reader(reader).map_err(candle::Error::wrap)?;
-    let weight_map = match json.get("weight_map") {
-        None => anyhow::bail!("no weight map in {json_path:?}"),
-        Some(serde_json::Value::Object(map)) => map,
-        Some(_) => anyhow::bail!("weight map in {json_path:?} is not an object"),
-    };
-
-    let files = weight_map
-        .values()
-        .filter_map(|value| value.as_str())
-        .map(ToOwned::to_owned)
-        .collect::<HashSet<_>>();
-
-    files
+    let json = serde_json::from_reader(File::open(json_path)?)
+        .with_context(|| format!("reading {json_path:?}"))?;
+    weight_shards(&json)
+        .with_context(|| format!("invalid weight index {json_path:?}"))?
         .into_iter()
-        .map(|file| hub_file(repo, &file).with_context(|| format!("loading weight shard {file}")))
+        .map(|(file, names)| {
+            let (_, path) =
+                hub_file(repo, &[file]).with_context(|| format!("loading weight shard {file}"))?;
+            validate_safetensors_shard(&path, &names)?;
+            Ok(path)
+        })
         .collect()
 }
 
@@ -447,7 +528,7 @@ fn main() -> Result<()> {
     if args.debug {
         debug_log!(debug, "fetching config from {}", args.model_id);
     }
-    let config_path = hub_file(&repo, "config.json").context("loading config.json")?;
+    let (_, config_path) = hub_file(&repo, &["config.json"]).context("loading config.json")?;
     if args.debug {
         debug_log!(debug, "config loaded from {}", config_path.display());
     }
@@ -456,9 +537,13 @@ fn main() -> Result<()> {
     if args.debug {
         debug_log!(debug, "fetching model weights from {}", args.model_id);
     }
-    let safetensors_files = match hub_file(&repo, "model.safetensors.index.json") {
-        Ok(index_path) => hub_load_safetensors(&repo, &index_path)?,
-        Err(_) => vec![hub_file(&repo, "model.safetensors").context("loading model.safetensors")?],
+    const INDEX: &str = "model.safetensors.index.json";
+    let (name, path) = hub_file(&repo, &[INDEX, "model.safetensors"])
+        .context("loading model.safetensors or its shard index")?;
+    let safetensors_files = if name == INDEX {
+        hub_load_safetensors(&repo, &path)?
+    } else {
+        vec![path]
     };
     if args.debug {
         let total_bytes: u64 = safetensors_files
@@ -479,8 +564,13 @@ fn main() -> Result<()> {
     }
     // SAFETY: The safetensors files are downloaded from HuggingFace Hub and are not
     // modified while memory-mapped. The mmap lifetime is tied to the VarBuilder.
-    let vb =
-        unsafe { VarBuilder::from_mmaped_safetensors(&safetensors_files, DType::F32, &device)? };
+    let vb = unsafe {
+        if cfg!(unix) && device.is_cpu() && !args.mmap {
+            load_safetensors(&safetensors_files, &device)?
+        } else {
+            VarBuilder::from_mmaped_safetensors(&safetensors_files, DType::F32, &device)?
+        }
+    };
     let model = from_config_value(config, vb)?;
     if args.debug {
         debug_log!(debug, "model loaded successfully");
@@ -579,6 +669,14 @@ fn main() -> Result<()> {
 
     if args.debug {
         debug_log!(debug, "transcription complete");
+        if args.stream {
+            debug_log!(
+                debug,
+                "recovery_attempts={} unresolved_gaps={}",
+                result.recovery_attempts(),
+                result.unresolved_gaps()
+            );
+        }
         let token_count = result.iter_tokens().count();
         debug_log!(
             debug,
@@ -616,6 +714,88 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cached_weights_skip_remote_index_lookup() {
+        let names = ["index", "single"];
+        for cached in names {
+            let (found, _) = first_available(&names, false, |name, local| {
+                assert!(local, "unexpected Hub request for {name}");
+                anyhow::ensure!(name == cached, "not cached");
+                Ok(PathBuf::from(name))
+            })
+            .unwrap();
+            assert_eq!(found, cached);
+        }
+    }
+
+    #[test]
+    fn empty_cache_respects_offline_setting_and_index_preference() {
+        for offline in [true, false] {
+            let result = first_available(&["index", "single"], offline, |name, local| {
+                assert!(local || !offline);
+                anyhow::ensure!(!local, "empty cache");
+                Ok(PathBuf::from(name))
+            });
+            if offline {
+                assert!(result.unwrap_err().to_string().contains("empty cache"));
+            } else {
+                assert_eq!(result.unwrap().0, "index");
+            }
+        }
+    }
+
+    #[test]
+    fn index_groups_tensors_by_relative_shard_path() {
+        let index = json!({"weight_map": {
+            "z": "second.safetensors",
+            "a": "nested/first.safetensors",
+            "b": "nested/first.safetensors",
+        }});
+        assert_eq!(
+            weight_shards(&index).unwrap(),
+            BTreeMap::from([
+                ("nested/first.safetensors", vec!["a", "b"]),
+                ("second.safetensors", vec!["z"]),
+            ])
+        );
+    }
+
+    #[test]
+    fn index_rejects_empty_or_malformed_weight_maps() {
+        for index in [
+            json!({}),
+            json!({"weight_map": {}}),
+            json!({"weight_map": []}),
+            json!({"weight_map": {"": "file.safetensors"}}),
+            json!({"weight_map": {"x": "file.safetensors", "y": null}}),
+        ] {
+            assert!(weight_shards(&index).is_err(), "accepted {index}");
+        }
+    }
+
+    #[test]
+    fn index_rejects_unsafe_shard_paths() {
+        for path in [
+            "",
+            " ",
+            "/file",
+            "./file",
+            "shards/../file",
+            "shards//file",
+            "shards/",
+            r"..\file",
+            "C:/file",
+            "%2e%2e/file",
+            "file?query",
+            "file#fragment",
+            "file\0",
+        ] {
+            let index = json!({"weight_map": {"x": "file.safetensors", "y": path}});
+            assert!(weight_shards(&index).is_err(), "accepted {path:?}");
+        }
+    }
 
     #[test]
     fn stream_window_always_advances() {
@@ -760,6 +940,38 @@ mod tests {
     }
 
     #[test]
+    fn stream_policy_requires_stream_and_keeps_the_selected_window() {
+        let window = chunking(10.0, 5.0);
+        for (name, expected) in [
+            ("fixed", window),
+            ("recover", window.with_recovery()),
+            ("pauses", window.with_pause_splitting()),
+        ] {
+            assert!(parse(&["--stream-policy", name]).is_err());
+            assert_eq!(
+                parse(&[
+                    "--stream",
+                    "--stream-chunk-secs",
+                    "10",
+                    "--stream-policy",
+                    name
+                ]),
+                Ok(Mode::Stream(expected))
+            );
+        }
+        assert!(parse(&["--stream", "--stream-policy", "bad"]).is_err());
+    }
+
+    #[test]
+    fn mmap_is_opt_in_and_independent_of_streaming() {
+        let args = ["parakeet", "--input", "a.wav"];
+        assert!(!parse_cli(args).unwrap().0.mmap);
+        let (args, mode) = parse_cli(args.into_iter().chain(["--mmap"])).unwrap();
+        assert!(args.mmap);
+        assert_eq!(mode, Mode::Whole);
+    }
+
+    #[test]
     fn overlap_without_chunk_duration_is_an_error() {
         // It used to be accepted and ignored.
         let err = parse(&["--overlap-duration", "5"]).unwrap_err();
@@ -857,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_logger_shows_only_this_crate() {
+    fn debug_logger_excludes_dependencies_and_window_traces() {
         use log::Log;
         let logger = DebugLogger(Arc::new(DebugOutput::new(
             Instant::now(),
@@ -872,6 +1084,7 @@ mod tests {
             )
         };
         assert!(enabled("parakeet_candle_rs::parakeet::tdt"));
+        assert!(!enabled("parakeet_candle_rs::parakeet::chunking"));
         assert!(!enabled("hf_hub"));
         assert!(!enabled("reqwest::connect"));
     }
