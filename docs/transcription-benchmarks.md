@@ -1,8 +1,11 @@
 # Transcription benchmarks
 
-Use `--stream --stream-policy recover` when missing passages matter most.
-The new default merge recovered six words without another model pass.
-Recovery restored both missing passages, at the cost of extra decoding.
+The CLI uses recovery for `--stream` with the default TDT 0.6B v3 model,
+greedy decoding and 30-second windows on CPU or CUDA. It restored both
+missing passages at the cost of extra decoding. Use `--stream-policy fixed`
+to skip retries. Other configurations and the Rust API default to fixed
+windows. Whole-file transcription is unchanged.
+
 The faster pause and live modes each lost words on at least one test set,
 so both remain opt-in. Direct float32 loading is the new Unix CPU default.
 
@@ -20,8 +23,8 @@ and word error rate. Total edits include skipped words.
 | Mode | Mixed speakers | Single speaker |
 | --- | ---: | ---: |
 | Original fixed windows | 31 / 73 / 4.84% | 1 / 30 / 3.97% |
-| New fixed windows | 25 / 67 / 4.44% | 1 / 30 / 3.97% |
-| Fixed windows with recovery | 4 / 45 / 2.98% | 1 / 30 / 3.97% |
+| New fixed windows without retries | 25 / 67 / 4.44% | 1 / 30 / 3.97% |
+| Fixed windows with recovery (CLI default for this model) | 4 / 45 / 2.98% | 1 / 30 / 3.97% |
 | Split at pauses | 2 / 41 / 2.72% | 2 / 32 / 4.24% |
 | Entire file in memory, both builds | 2 / 46 / 3.05% | 2 / 30 / 3.97% |
 
@@ -45,6 +48,13 @@ took 27.66 s against 43.67 s. The single-speaker group took 14.96 s against
 20.50 s. Each median comes from the group total per run. They need not
 sum to the median across all files. These comparisons include any retries.
 The separate fixed, recovery and full-file checks establish accuracy only.
+
+With no policy flag, the CPU CLI matched the saved recovery results on
+all 11 files and the four reserved recordings. The check compared text,
+every token field, packet counts and retry counts. Explicit
+`--stream-policy fixed` reproduced the fixed-window results on Clean 0
+and Clean 2. A failed retry preserves the first pass, while primary decode
+errors still stop transcription.
 
 The pause policy missed “he” near a cut in Check 3 (`hold3`). Moving the cuts later
 did not reliably help. Use fixed overlap for the more conservative choice.
@@ -123,8 +133,10 @@ local files for CLI inference.
 ## GPU checks
 
 An RTX 5080 ran synchronized float32 inference with CUDA 13.5 and cudarc's
-13.4 bindings. The existing clip, cached live and fixed-window paths retained
-the original text, IDs, times and confidence exactly. Five alternating pairs
+13.4 bindings. The build used `CUDARC_CUDA_VERSION=13040` because cudarc
+0.19.10 rejected this host's detected toolkit version. The existing clip,
+cached live and fixed-window paths retained the original text, IDs, times
+and confidence exactly. Five alternating pairs
 gave 0.350 s and 0.351 s median model loads, and 0.432 s and 0.418 s for the
 seven-second LibriVox clip. Longer GPU tests ran in separate batches on the
 shared host, so they cannot establish an overall speed improvement.
@@ -141,8 +153,9 @@ streaming settings, 3.38 s with quality drafts and 3.02 s with final-only
 output. All three transcribed all 13 words. Per-process NVML sampling at
 roughly 10 ms intervals measured 2,886 MiB for the original settings and
 2,888 MiB for either quality mode. The measurements include context and
-cache allocations and may miss short spikes. The final CUDA CLI reproduced
-the reference clip and the recovered Clean 2 transcript. Metal was not tested.
+cache allocations and may miss short spikes. With the new default, the CUDA
+CLI recovered both missing passages once each and matched all 412 tokens
+from the explicit Clean 2 recovery run. Metal was not tested.
 
 ## Reproduce the CPU comparison
 

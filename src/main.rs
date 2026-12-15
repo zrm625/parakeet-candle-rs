@@ -36,13 +36,16 @@ enum OutputFormat {
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum StreamPolicy {
-    /// Use fixed overlapping windows (default).
+    /// Use fixed overlapping windows without retries.
     Fixed,
     /// Retry likely gaps in the fixed windows.
     Recover,
     /// Split at clear pauses when possible and retry likely gaps.
     Pauses,
 }
+
+const DEFAULT_MODEL_ID: &str = "mlx-community/parakeet-tdt-0.6b-v3";
+const DEFAULT_STREAM_SECS: f64 = 30.0;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Parakeet ASR on Candle", long_about = None)]
@@ -52,7 +55,7 @@ struct Args {
     cpu: bool,
 
     /// Hugging Face model id.
-    #[arg(long, default_value = "mlx-community/parakeet-tdt-0.6b-v3")]
+    #[arg(long, default_value = DEFAULT_MODEL_ID)]
     model_id: String,
 
     /// Force memory-mapped loading. Unix CPUs read float32 weights directly by default.
@@ -93,14 +96,15 @@ struct Args {
     #[arg(long, default_value_t = false, conflicts_with = "chunk_duration")]
     stream: bool,
 
-    /// Select how --stream handles window boundaries [default: fixed].
+    /// Override the file streaming policy. The default is recover for
+    /// greedy TDT 0.6B v3 with 30-second windows on CPU or CUDA, fixed otherwise.
     #[arg(long, value_enum, requires = "stream")]
     stream_policy: Option<StreamPolicy>,
 
     /// Audio chunk duration in seconds per streaming iteration (minimum 5).
     /// Fixed windows overlap by min(15, chunk / 2) seconds. Windows split at
     /// pauses do not overlap. --overlap-duration does not apply to --stream.
-    #[arg(long, default_value_t = 30.0, value_parser = parse_positive_secs)]
+    #[arg(long, default_value_t = DEFAULT_STREAM_SECS, value_parser = parse_positive_secs)]
     stream_chunk_secs: f64,
 
     /// Replace audio packets that fail to decode with silence of the same
@@ -108,6 +112,24 @@ struct Args {
     /// replaced. Timestamps after a replaced packet stay aligned.
     #[arg(long, default_value_t = false)]
     skip_bad_packets: bool,
+}
+
+impl Args {
+    fn stream_policy(&self) -> StreamPolicy {
+        if let Some(policy) = self.stream_policy {
+            return policy;
+        }
+        // Keep custom settings and untested backends on the original path.
+        if self.model_id == DEFAULT_MODEL_ID
+            && self.beam.is_none()
+            && self.stream_chunk_secs == DEFAULT_STREAM_SECS
+            && (self.cpu || cuda_is_available() || !metal_is_available())
+        {
+            StreamPolicy::Recover
+        } else {
+            StreamPolicy::Fixed
+        }
+    }
 }
 
 /// The overlap for `--chunk-duration` when `--overlap-duration` is not set.
@@ -161,10 +183,10 @@ impl Mode {
             (true, _, _) => {
                 let (chunk, overlap) = stream_window(args.stream_chunk_secs);
                 let fixed = Chunking::new(chunk, overlap).map_err(invalid)?;
-                Ok(Mode::Stream(match args.stream_policy {
-                    None | Some(StreamPolicy::Fixed) => fixed,
-                    Some(StreamPolicy::Recover) => fixed.with_recovery(),
-                    Some(StreamPolicy::Pauses) => fixed.with_pause_splitting(),
+                Ok(Mode::Stream(match args.stream_policy() {
+                    StreamPolicy::Fixed => fixed,
+                    StreamPolicy::Recover => fixed.with_recovery(),
+                    StreamPolicy::Pauses => fixed.with_pause_splitting(),
                 }))
             }
             (false, Some(chunk), overlap) => {
@@ -614,7 +636,8 @@ fn main() -> Result<()> {
             if args.debug {
                 debug_log!(
                     debug,
-                    "streaming mode: chunk={:.1}s overlap={:.1}s",
+                    "streaming mode: policy={:?} chunk={:.1}s overlap={:.1}s",
+                    args.stream_policy(),
                     chunking.chunk_secs(),
                     chunking.overlap_secs()
                 );
@@ -932,10 +955,42 @@ mod tests {
             parse(&["--chunk-duration", "10", "--overlap-duration", "0"]),
             Ok(Mode::Chunked(chunking(10.0, 0.0)))
         );
-        assert_eq!(parse(&["--stream"]), Ok(Mode::Stream(chunking(30.0, 15.0))));
+        assert_eq!(
+            parse(&["--stream", "--stream-policy", "fixed"]),
+            Ok(Mode::Stream(chunking(30.0, 15.0)))
+        );
         assert_eq!(
             parse(&["--stream", "--stream-chunk-secs", "10"]),
             Ok(Mode::Stream(chunking(10.0, 5.0)))
+        );
+    }
+
+    #[test]
+    fn streaming_recovers_by_default_only_for_the_tested_profile() {
+        let fixed = chunking(30.0, 15.0);
+        assert_eq!(
+            parse(&["--cpu", "--stream"]),
+            Ok(Mode::Stream(fixed.with_recovery()))
+        );
+        for extra in [
+            ["--stream-policy", "fixed"],
+            ["--model-id", "other/checkpoint"],
+            ["--beam-size", "4"],
+        ] {
+            assert_eq!(
+                parse(&["--cpu", "--stream", extra[0], extra[1]]),
+                Ok(Mode::Stream(fixed))
+            );
+        }
+        assert_eq!(
+            parse(&[
+                "--stream",
+                "--model-id",
+                "other/checkpoint",
+                "--stream-policy",
+                "recover"
+            ]),
+            Ok(Mode::Stream(fixed.with_recovery()))
         );
     }
 
@@ -981,8 +1036,8 @@ mod tests {
         );
         // --stream documents that it ignores --overlap-duration.
         assert_eq!(
-            parse(&["--stream", "--overlap-duration", "5"]),
-            Ok(Mode::Stream(chunking(30.0, 15.0)))
+            parse(&["--cpu", "--stream", "--overlap-duration", "5"]),
+            Ok(Mode::Stream(chunking(30.0, 15.0).with_recovery()))
         );
     }
 

@@ -31,17 +31,19 @@ On Unix CPUs, the CLI reads float32 weights directly into the model buffers to r
 
 ## Long recordings and live audio
 
-For a recording with missing passages, start with recovery enabled.
+Use `--stream` to transcribe long recordings with bounded audio buffering.
 
 ```sh
-cargo run --locked --release -- --input audio.wav --stream --stream-policy recover
+cargo run --locked --release -- --input audio.wav --stream
 ```
 
-- `fixed` (default) uses 30-second windows with 15 seconds of overlap.
-- `recover` checks gaps for speech before it reports final tokens. It retries at most one gap per window. Use `--debug` to see how many retries failed the timing or context checks. Short omissions can still go undetected.
-- `pauses` also looks for a quiet 200 ms interval between 10 and 20 seconds. It cuts there without repeating audio, falling back to fixed overlap if no pause qualifies. It can miss short words. Windows of 20 seconds or less use recovery alone.
+With the default TDT 0.6B v3 model, greedy decoding and 30-second windows on CPU or CUDA, the CLI automatically retries likely gaps in speech. Other models, beam search, custom window lengths and Metal keep fixed windows without retries. Use `--stream-policy` to choose explicitly.
 
-The library equivalents are `Chunking::new(30., 15.)?`, `.with_recovery()` and `.with_pause_splitting()`. Read the counts with `AlignedResult::recovery_attempts()` and `unresolved_gaps()`. Reported tokens stay final. These checks use timing gaps, so they cannot detect a missing word covered by another token's duration, as often happens with CTC.
+- `recover` checks for likely missing speech before reporting final tokens. It tries one extra decode per affected window. A failed retry or a disagreement with neighboring words leaves the first pass intact. Use `--debug` to see the selected policy, retry count and unresolved gaps.
+- `fixed` uses the same overlapping windows and skips the extra decode. Choose this for predictable processing time.
+- `pauses` looks for a quiet 200 ms interval between 10 and 20 seconds. It cuts there without repeating audio, falling back to fixed overlap if no pause qualifies. It includes recovery but can miss short words. Windows of 20 seconds or less use recovery alone.
+
+In the Rust API, `Chunking::new(30., 15.)?` keeps fixed windows. Add `.with_recovery()` or `.with_pause_splitting()` to opt in. Read the counts with `AlignedResult::recovery_attempts()` and `unresolved_gaps()`. Reported tokens stay final. Timing gaps cannot reveal an omission covered by another token's duration, as often happens with CTC.
 
 For microphone input, `model.stream_quality(config, StreamingOutput::WithDrafts)?` batches audio into one-second updates with 24 frames of lookahead. Use `StreamingOutput::FinalOnly` to skip draft decoding. Call `finalize()` once to include the last partial second. Keep `model.stream(...)` for more frequent updates and configurable latency. The CLI’s `--stream` option processes files without the live encoder cache.
 

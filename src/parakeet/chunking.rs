@@ -57,7 +57,9 @@ impl Chunking {
     }
 
     /// Use fixed windows and retry a suspected gap in speech once before
-    /// reporting final tokens. Replaces any previous window policy.
+    /// reporting final tokens. If the extra decode fails, the first pass
+    /// is retained and [`AlignedResult::unresolved_gaps`] counts the gap.
+    /// Replaces any previous window policy.
     #[must_use]
     pub fn with_recovery(mut self) -> Self {
         self.policy = Policy::Recover;
@@ -267,7 +269,7 @@ impl ChunkMerger {
                 &mut self.tokens,
                 start,
                 generate,
-            )?;
+            );
         }
         Ok(())
     }

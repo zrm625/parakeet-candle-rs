@@ -19,14 +19,20 @@ impl Recovery {
         tokens: &mut Vec<AlignedToken>,
         pending: usize,
         generate: &mut impl FnMut(&[f32]) -> Result<AlignedResult>,
-    ) -> Result<()> {
+    ) {
         let offset = window.offset as f64 / rate as f64;
         let end = offset + window.samples.len() as f64 / rate as f64;
         let sample =
             |t: f64| (((t - offset) * rate as f64).round() as usize).min(window.samples.len());
         let mut covered = offset;
-        // Sort only the part of this window that can still change.
-        tokens[pending..].sort_by(|a, b| a.start().total_cmp(&b.start()));
+        // Coverage needs time order, but future merges depend on the
+        // original order. Save only a disordered, unreported suffix.
+        let suffix = &mut tokens[pending..];
+        let original = (!suffix.is_sorted_by(|a, b| a.start() <= b.start())).then(|| {
+            let original = suffix.to_vec();
+            suffix.sort_by(|a, b| a.start().total_cmp(&b.start()));
+            original
+        });
         let start = pending + tokens[pending..].partition_point(|t| t.start() < offset);
         for i in start..=tokens.len() {
             let next = tokens.get(i).map_or(end, |t| t.start().min(end));
@@ -60,22 +66,35 @@ impl Recovery {
                 let mut shifted = vec![0.; pad];
                 shifted.extend_from_slice(window.samples);
                 origin -= pad as f64 / rate as f64;
-                generate(&shifted)?
+                generate(&shifted)
             } else {
-                generate(&window.samples[from..to])?
+                generate(&window.samples[from..to])
             };
-            let mut retry = retry.into_tokens();
+            let mut retry = match retry {
+                Ok(result) => result.into_tokens(),
+                Err(error) => {
+                    // The primary decode already succeeded. Keep that
+                    // transcript if the optional second pass cannot run.
+                    log::warn!("Gap recovery failed at {:.2}s: {error}", gap.start);
+                    self.unresolved += 1;
+                    break;
+                }
+            };
             for token in &mut retry {
                 token.shift(origin);
             }
             retry.retain(|t| (offset..end).contains(&t.start()));
-            if !fill(tokens, start, i, gap, retry) {
-                self.unresolved += 1;
+            if fill(tokens, start, i, gap, retry) {
+                return;
             }
+            self.unresolved += 1;
             // Limit the extra work to one window even on corrupted audio.
             break;
         }
-        Ok(())
+        if let Some(original) = original {
+            tokens.truncate(pending);
+            tokens.extend(original);
+        }
     }
 }
 
@@ -313,6 +332,76 @@ mod tests {
         ]);
         assert!(!fill(&mut tokens, 0, 3, 1.0..4., retry));
         assert_eq!(tokens.last().unwrap().text(), " correct");
+    }
+
+    #[test]
+    fn a_retry_error_preserves_the_first_pass_and_its_callbacks() {
+        let mut source = VecSource {
+            data: spoken(6),
+            pos: 0,
+        };
+        let mut calls = 0;
+        let mut reported = Vec::new();
+        let result = run_source(
+            &mut source,
+            windows(),
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    return Ok(one_sentence(vec![
+                        token(1, " Keep", 0.2),
+                        token(2, " this", 0.6),
+                    ]));
+                }
+                candle::bail!("retry failed")
+            },
+            |p| {
+                reported.extend_from_slice(p.new_tokens);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result.text(), "Keep this");
+        assert_eq!(
+            (result.recovery_attempts(), result.unresolved_gaps()),
+            (1, 1)
+        );
+        assert_eq!(
+            serde_json::to_value(reported).unwrap(),
+            serde_json::to_value(result.tokens()).unwrap()
+        );
+    }
+
+    #[test]
+    fn rejected_retry_preserves_pending_order_for_the_next_merge() {
+        let audio = spoken(6);
+        let window = Window {
+            offset: 0,
+            samples: &audio,
+            overlap_secs: 0.,
+            next_offset: 3 * SR,
+            last: false,
+        };
+        let mut tokens = vec![
+            token(0, " Stable", 0.),
+            token(1, " one", 1.),
+            token(2, " two", 0.8),
+        ];
+        let original = serde_json::to_value(&tokens).unwrap();
+        let mut stats = Recovery::default();
+        stats.check(window, SR, &mut tokens, 1, &mut |_| {
+            Ok(one_sentence(vec![]))
+        });
+        assert_eq!(stats.unresolved, 1);
+        assert_eq!(serde_json::to_value(tokens).unwrap(), original);
+    }
+
+    #[test]
+    fn primary_decode_errors_still_stop_transcription() {
+        let error =
+            run_slice(&spoken(6), windows(), |_| candle::bail!("primary failed")).unwrap_err();
+        assert!(error.to_string().contains("primary failed"));
     }
 
     #[test]

@@ -194,7 +194,7 @@ impl AlignedResult {
     }
 
     /// Number of retried gaps where we kept the original tokens because
-    /// the new decode lacked coverage or disagreed with its neighbors.
+    /// the extra decode failed, lacked coverage or disagreed with its neighbors.
     #[must_use]
     pub fn unresolved_gaps(&self) -> usize {
         self.unresolved_gaps
