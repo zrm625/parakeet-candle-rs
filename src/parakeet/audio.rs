@@ -918,6 +918,15 @@ pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Re
 
     let n_fft_bins = n_fft / 2 + 1;
     let filters = mel_filterbank(args.sample_rate, n_fft, args.features);
+    // Each filter only covers a few bins, so skip the zeros around them.
+    let filters: Vec<(usize, &[f32])> = filters
+        .chunks_exact(n_fft_bins)
+        .map(|filter| {
+            let start = filter.iter().position(|&w| w != 0.0).unwrap_or(0);
+            let end = filter.iter().rposition(|&w| w != 0.0).map_or(0, |i| i + 1);
+            (start, &filter[start..end.max(start)])
+        })
+        .collect();
 
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(n_fft);
     let mut frame_buf = fft.make_input_vec();
@@ -944,9 +953,8 @@ pub fn get_logmel(samples: &[f32], args: &PreprocessArgs, device: &Device) -> Re
             *mag = spectral_magnitude(*bin, args.mag_power);
         }
 
-        for mel_idx in 0..args.features {
-            let filter = &filters[mel_idx * n_fft_bins..(mel_idx + 1) * n_fft_bins];
-            let sum: f32 = filter.iter().zip(&mags).map(|(f, m)| f * m).sum();
+        for (mel_idx, &(start, filter)) in filters.iter().enumerate() {
+            let sum: f32 = filter.iter().zip(&mags[start..]).map(|(f, m)| f * m).sum();
             mel[mel_idx * frame_count + frame] = args.log_guard.log(sum);
         }
     }

@@ -1,11 +1,11 @@
 use std::num::NonZeroUsize;
 
-use candle::{D, DType, IndexOp, Result, Tensor};
+use candle::{D, DType, Result, Tensor};
 use candle_nn::{Embedding, Linear, Module, VarBuilder};
 
 use crate::parakeet::alignment::AlignedToken;
 use crate::parakeet::decoder::{
-    Decoder, DecoderState, Transducer, WindowEnd, confidence_from_logits,
+    Decoder, DecoderState, GreedySteps, Transducer, WindowEnd, argmax, confidence_from_logits,
 };
 use crate::parakeet::model::DecodingConfig;
 use crate::parakeet::tokenizer;
@@ -347,9 +347,21 @@ impl JointNetwork {
         })
     }
 
-    pub(crate) fn forward(&self, enc: &Tensor, pred: &Tensor) -> Result<Tensor> {
-        let enc = self.enc.forward(enc)?;
-        let pred = self.pred.forward(pred)?;
+    /// Projects encoder features to the joint's hidden width, for
+    /// [`join`](Self::join). Each frame is projected on its own, so a whole
+    /// window can be projected once instead of frame by frame.
+    pub(crate) fn project_encoder(&self, enc: &Tensor) -> Result<Tensor> {
+        self.enc.forward(enc)
+    }
+
+    /// Projects the prediction network's output, for [`join`](Self::join).
+    pub(crate) fn project_prediction(&self, pred: &Tensor) -> Result<Tensor> {
+        self.pred.forward(pred)
+    }
+
+    /// The logits for projected encoder features `(B, T, H)` and a projected
+    /// prediction `(B, U, H)`, shaped `(B, T, U, outputs)`.
+    pub(crate) fn join(&self, enc: &Tensor, pred: &Tensor) -> Result<Tensor> {
         let enc = enc.unsqueeze(2)?;
         let pred = pred.unsqueeze(1)?;
         let mut x = enc.broadcast_add(&pred)?;
@@ -392,17 +404,14 @@ impl Decoder for RnntDecoder {
         let mut hypothesis = Vec::new();
         let mut step = 0usize;
         let mut new_symbols = 0usize;
-        let mut state = state.clone();
+        let mut steps = GreedySteps::new(&self.transducer, feature, state)?;
 
         while step < length {
-            let out = self.transducer.step(&state, &feature.narrow(1, step, 1)?)?;
-
-            let token_logits = out.joint_out.i((0, 0, 0, ..))?;
-            let pred_token = token_logits.argmax(D::Minus1)?.to_vec0::<u32>()? as usize;
-
-            let confidence = confidence_from_logits(&token_logits, vocab_size)?;
+            let token_logits = steps.logits(step)?;
+            let pred_token = argmax(&token_logits);
 
             if pred_token != self.vocabulary.len() {
+                let confidence = confidence_from_logits(&token_logits, vocab_size);
                 hypothesis.push(AlignedToken::new(
                     pred_token,
                     tokenizer::token_text(pred_token, &self.vocabulary)?,
@@ -410,7 +419,7 @@ impl Decoder for RnntDecoder {
                     1.0 * tr,
                     confidence,
                 ));
-                state = out.emit(pred_token);
+                steps.emit(pred_token)?;
 
                 new_symbols += 1;
                 if new_symbols >= self.max_symbols.get() {
@@ -423,8 +432,36 @@ impl Decoder for RnntDecoder {
             }
         }
 
-        Ok((hypothesis, state))
+        Ok((hypothesis, steps.into_state()))
     }
+}
+
+/// A transducer with random weights, three tokens and a blank. Encoder
+/// features must have width 2.
+#[cfg(test)]
+pub(crate) fn random_transducer() -> Transducer {
+    let vb = VarBuilder::from_varmap(&candle_nn::VarMap::new(), DType::F32, &candle::Device::Cpu);
+    let size = 2;
+    let predictor = PredictNetwork {
+        pred_hidden: size,
+        embed: candle_nn::embedding(4, size, vb.pp("embed")).unwrap(),
+        dec_rnn: Lstm {
+            layers: vec![LstmLayer {
+                w_ih: Tensor::randn(0f32, 1.0, (4 * size, size), vb.device()).unwrap(),
+                w_hh: Tensor::randn(0f32, 1.0, (4 * size, size), vb.device()).unwrap(),
+                bias: Tensor::randn(0f32, 1.0, 4 * size, vb.device()).unwrap(),
+            }],
+            hidden_size: size,
+            num_layers: 1,
+        },
+    };
+    let joint = JointNetwork {
+        pred: candle_nn::linear(size, size, vb.pp("pred")).unwrap(),
+        enc: candle_nn::linear(size, size, vb.pp("enc")).unwrap(),
+        activation: JointActivation::Tanh,
+        out: candle_nn::linear(size, 4, vb.pp("out")).unwrap(),
+    };
+    Transducer { predictor, joint }
 }
 
 /// A transducer whose joint network outputs `joint_out` at every step,
