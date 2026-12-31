@@ -6,8 +6,7 @@
 
 use std::fmt;
 
-use candle::{D, Result, Tensor};
-use candle_nn::ops::softmax;
+use candle::{D, Device, Result, Tensor};
 
 use crate::parakeet::alignment::AlignedToken;
 use crate::parakeet::ctc::OpenToken;
@@ -122,7 +121,7 @@ impl DecoderState {
         }
     }
 
-    fn after_emitting(token: usize, lstm: (Tensor, Tensor)) -> Self {
+    pub(crate) fn after_emitting(token: usize, lstm: (Tensor, Tensor)) -> Self {
         Self {
             predictor: Some(PredictorContext {
                 last_token: Some(token),
@@ -187,33 +186,147 @@ impl TransducerStep {
     }
 }
 
+/// The prediction network's output for one decoder state. It only changes
+/// when a token is emitted.
+#[derive(Clone)]
+pub(crate) struct Prediction {
+    /// Projected for the joint network, `(1, 1, H)`.
+    pub(crate) projected: Tensor,
+    pub(crate) lstm: (Tensor, Tensor),
+}
+
 impl Transducer {
-    /// Runs the prediction network from `state` and joins it with
-    /// `enc_frame` (shape `(1, 1, D)`).
-    pub(crate) fn step(&self, state: &DecoderState, enc_frame: &Tensor) -> Result<TransducerStep> {
+    /// Runs the prediction network from `state`.
+    pub(crate) fn predict(&self, state: &DecoderState, device: &Device) -> Result<Prediction> {
         let (decoder_out, lstm) = match &state.predictor {
             None => self.predictor.forward(None, None)?,
             Some(ctx) => match ctx.last_token {
                 Some(tok) => {
-                    let input = Tensor::from_vec(vec![tok as i64], (1, 1), enc_frame.device())?;
+                    let input = Tensor::from_vec(vec![tok as i64], (1, 1), device)?;
                     self.predictor
                         .forward(Some(&input), Some(ctx.lstm.clone()))?
                 }
                 None => self.predictor.forward(None, Some(ctx.lstm.clone()))?,
             },
         };
-        let joint_out = self.joint.forward(enc_frame, &decoder_out)?;
-        Ok(TransducerStep { joint_out, lstm })
+        Ok(Prediction {
+            projected: self.joint.project_prediction(&decoder_out)?,
+            lstm,
+        })
+    }
+
+    /// Runs the prediction network from `state` and joins it with
+    /// `enc_frame` (shape `(1, 1, D)`).
+    pub(crate) fn step(&self, state: &DecoderState, enc_frame: &Tensor) -> Result<TransducerStep> {
+        let prediction = self.predict(state, enc_frame.device())?;
+        let enc_frame = self.joint.project_encoder(enc_frame)?;
+        Ok(TransducerStep {
+            joint_out: self.joint.join(&enc_frame, &prediction.projected)?,
+            lstm: prediction.lstm,
+        })
     }
 }
 
-pub(crate) fn confidence_from_logits(logits: &Tensor, vocab_size: usize) -> Result<f64> {
-    let probs = softmax(logits, D::Minus1)?;
-    let log_probs = (&probs + 1e-10)?.log()?;
-    let entropy = (&probs * &log_probs)?.sum_all()?.neg()?;
-    let entropy = entropy.to_vec0::<f32>()? as f64;
-    let max_entropy = (vocab_size as f64).ln();
-    Ok(1.0 - (entropy / max_entropy))
+/// The steps of a greedy transducer search over one window of frames.
+///
+/// The prediction network only depends on the tokens emitted so far, so it
+/// runs once per token here instead of once per step. Each step reads its
+/// logits back from the device in one transfer.
+#[derive(Clone)]
+pub(crate) struct GreedySteps<'a> {
+    transducer: &'a Transducer,
+    /// The window's encoder features, projected for the joint network.
+    frames: Tensor,
+    state: DecoderState,
+    /// The prediction for `state`, once a step needs it.
+    prediction: Option<Prediction>,
+}
+
+impl<'a> GreedySteps<'a> {
+    /// `features` is `(1, T, D)`.
+    pub(crate) fn new(
+        transducer: &'a Transducer,
+        features: &Tensor,
+        state: &DecoderState,
+    ) -> Result<Self> {
+        Self::from_projected(
+            transducer,
+            transducer.joint.project_encoder(features)?,
+            state,
+            None,
+        )
+    }
+
+    pub(crate) fn from_projected(
+        transducer: &'a Transducer,
+        frames: Tensor,
+        state: &DecoderState,
+        prediction: Option<Prediction>,
+    ) -> Result<Self> {
+        Ok(Self {
+            transducer,
+            frames,
+            state: state.clone(),
+            prediction,
+        })
+    }
+
+    fn prediction(&mut self) -> Result<&Prediction> {
+        let prediction = match self.prediction.take() {
+            Some(prediction) => prediction,
+            None => self.transducer.predict(&self.state, self.frames.device())?,
+        };
+        Ok(self.prediction.insert(prediction))
+    }
+
+    /// The joint network's output for `frame`.
+    pub(crate) fn logits(&mut self, frame: usize) -> Result<Vec<f32>> {
+        let enc_frame = self.frames.narrow(1, frame, 1)?;
+        let joint = &self.transducer.joint;
+        joint
+            .join(&enc_frame, &self.prediction()?.projected)?
+            .flatten_all()?
+            .to_vec1()
+    }
+
+    /// Emits `token`, which changes the state of every later step.
+    pub(crate) fn emit(&mut self, token: usize) -> Result<()> {
+        let lstm = self.prediction()?.lstm.clone();
+        self.state = DecoderState::after_emitting(token, lstm);
+        self.prediction = None;
+        Ok(())
+    }
+
+    /// The decoder state after the tokens emitted so far.
+    pub(crate) fn into_state(self) -> DecoderState {
+        self.state
+    }
+}
+
+/// The index of the largest value, or the first of several.
+pub(crate) fn argmax(values: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, value) in values.iter().enumerate() {
+        if *value > values[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// One minus the entropy of the softmax of `logits`, relative to the largest
+/// entropy `vocab_size` classes can have.
+pub(crate) fn confidence_from_logits(logits: &[f32], vocab_size: usize) -> f64 {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = logits.iter().map(|&l| f64::from((l - max).exp())).sum();
+    let entropy: f64 = logits
+        .iter()
+        .map(|&l| {
+            let p = f64::from((l - max).exp()) / sum;
+            -p * (p + 1e-10).ln()
+        })
+        .sum();
+    confidence_from_entropy(entropy, vocab_size)
 }
 
 /// The entropy of each frame's distribution. `probs` is `(1, T, V)`.
@@ -263,7 +376,7 @@ pub(crate) fn test_features(frames: usize) -> Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle::{DType, Device};
+    use candle::DType;
 
     #[derive(Debug)]
     struct PanicsOnDecode;
@@ -325,8 +438,7 @@ mod tests {
 
     #[test]
     fn confidence_from_logits_uniform_distribution() {
-        let logits = Tensor::zeros((4,), DType::F32, &Device::Cpu).unwrap();
-        let conf = confidence_from_logits(&logits, 4).unwrap();
+        let conf = confidence_from_logits(&[0.0; 4], 4);
         assert!(
             conf < 0.1,
             "uniform distribution should have low confidence, got {conf}"
@@ -335,9 +447,7 @@ mod tests {
 
     #[test]
     fn confidence_from_logits_peaked_distribution() {
-        let data = vec![-100.0f32, -100.0, 100.0, -100.0];
-        let logits = Tensor::from_vec(data, (4,), &Device::Cpu).unwrap();
-        let conf = confidence_from_logits(&logits, 4).unwrap();
+        let conf = confidence_from_logits(&[-100.0, -100.0, 100.0, -100.0], 4);
         assert!(
             conf > 0.9,
             "peaked distribution should have high confidence, got {conf}"
@@ -359,5 +469,41 @@ mod tests {
             "confidence should be positive for peaked distribution, got {conf}"
         );
         assert!(conf <= 1.0, "confidence should be <= 1.0, got {conf}");
+    }
+
+    #[test]
+    fn argmax_takes_the_first_of_equal_values() {
+        assert_eq!(argmax(&[0.0, 2.0, 1.0, 2.0]), 1);
+        assert_eq!(argmax(&[-1.0]), 0);
+    }
+
+    /// Greedy steps reuse the prediction between tokens. That must give the
+    /// same logits as predicting again at every step, as beam search does.
+    #[test]
+    fn greedy_steps_match_single_steps() {
+        let transducer = crate::parakeet::rnnt::random_transducer();
+        let features = Tensor::randn(0f32, 1.0, (1, 4, 2), &Device::Cpu).unwrap();
+        let mut steps = GreedySteps::new(&transducer, &features, &DecoderState::default()).unwrap();
+        let mut state = DecoderState::default();
+        for (frame, token) in [
+            (0, None),
+            (1, Some(1)),
+            (1, Some(0)),
+            (2, None),
+            (3, Some(2)),
+        ] {
+            let enc_frame = features.narrow(1, frame, 1).unwrap();
+            let single = transducer.step(&state, &enc_frame).unwrap();
+            let expected = single.joint_out.flatten_all().unwrap();
+            let actual = steps.logits(frame).unwrap();
+            for (a, e) in actual.iter().zip(expected.to_vec1::<f32>().unwrap()) {
+                assert!((a - e).abs() <= 1e-5, "frame {frame}: {a} vs {e}");
+            }
+            if let Some(token) = token {
+                steps.emit(token).unwrap();
+                state = single.emit(token);
+            }
+        }
+        assert_eq!(steps.into_state().last_token(), Some(2));
     }
 }

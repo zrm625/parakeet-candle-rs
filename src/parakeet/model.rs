@@ -1,5 +1,7 @@
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 
 use candle::{Device, Result, Tensor};
 use candle_nn::VarBuilder;
@@ -10,9 +12,11 @@ use crate::parakeet::chunking::{self, ChunkProgress, Chunking};
 use crate::parakeet::conformer::{Conformer, ConformerArgs};
 use crate::parakeet::ctc::{AuxCTCArgs, ConvASRDecoder, ConvASRDecoderArgs, CtcDecoder};
 use crate::parakeet::decoder::{Decoder, DecoderState, Transducer, decode_last_window};
+use crate::parakeet::linear::WeightFormat;
 use crate::parakeet::rnnt::{JointArgs, JointNetwork, PredictArgs, PredictNetwork, RnntDecoder};
 use crate::parakeet::streaming::{StreamingConfig, StreamingParakeet};
 use crate::parakeet::tdt::{Beam, Durations, TdtDecoder};
+use crate::parakeet::words::ExpectedWords;
 
 #[derive(Debug, Clone)]
 pub struct Greedy;
@@ -26,10 +30,54 @@ pub enum Decoding {
     Beam(Beam),
 }
 
+/// Settings for time-synchronous RNNT beam search with prefix merging.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RnntBeamConfig {
+    /// Maximum active hypotheses kept after each frame (e.g. 4 or 8).
+    pub beam_size: usize,
+    /// Additive log-prob reward per emitted non-blank token.
+    pub token_bonus: f32,
+    /// Skip branching on frames where `beam.len() == 1` and top-1 beats #2 by >= `fast_margin`.
+    pub fast_margin: f32,
+    /// Prune intra-frame expansions worse than `best_blank - prune_margin`.
+    pub prune_margin: f32,
+}
+
+impl Default for RnntBeamConfig {
+    fn default() -> Self {
+        Self {
+            beam_size: 4,
+            token_bonus: 0.0,
+            fast_margin: 4.5,
+            prune_margin: 5.0,
+        }
+    }
+}
+
+/// Callback type for N-best hypothesis rescoring.
+pub type NBestRescoreFn = dyn Fn(&[(f64, String)]) -> usize + Send + Sync;
+
+/// Optional N-best rescorer invoked on the finished RNNT beam candidates
+/// `(acoustic_score, text)`, returning the index of the selected candidate.
+#[derive(Clone)]
+pub struct NBestRescorer(pub Arc<NBestRescoreFn>);
+
+impl fmt::Debug for NBestRescorer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NBestRescorer(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodingConfig {
     pub decoding: Decoding,
     pub sentence: SentenceConfig,
+    /// Words to prefer, from [`ParakeetModel::expected_words`].
+    pub expected_words: Option<ExpectedWords>,
+    /// Optional time-synchronous RNNT beam search settings.
+    pub rnnt_beam: Option<RnntBeamConfig>,
+    /// Optional N-best rescorer for RNNT beam hypotheses.
+    pub nbest_rescorer: Option<NBestRescorer>,
 }
 
 impl Default for DecodingConfig {
@@ -37,6 +85,9 @@ impl Default for DecodingConfig {
         Self {
             decoding: Decoding::Greedy(Greedy),
             sentence: SentenceConfig::default(),
+            expected_words: None,
+            rnnt_beam: None,
+            nbest_rescorer: None,
         }
     }
 }
@@ -204,10 +255,15 @@ impl DecoderSpec {
         })
     }
 
-    fn load(self, vb: &VarBuilder, time_ratio: f64) -> Result<Box<dyn Decoder>> {
+    fn load(
+        self,
+        format: WeightFormat,
+        vb: &VarBuilder,
+        time_ratio: f64,
+    ) -> Result<Box<dyn Decoder>> {
         Ok(match self {
             Self::Tdt { config, aux_ctc } => {
-                let transducer = load_transducer(&config.decoder, &config.joint, vb)?;
+                let transducer = load_transducer(&config.decoder, &config.joint, format, vb)?;
                 if let Some(aux_ctc) = aux_ctc {
                     ConvASRDecoder::load(&aux_ctc, vb.pp("ctc_decoder"))?;
                 }
@@ -220,7 +276,7 @@ impl DecoderSpec {
                 })
             }
             Self::Rnnt(config) => Box::new(RnntDecoder {
-                transducer: load_transducer(&config.decoder, &config.joint, vb)?,
+                transducer: load_transducer(&config.decoder, &config.joint, format, vb)?,
                 vocabulary: config.joint.vocabulary,
                 max_symbols: config.decoding.greedy.max_symbols,
                 time_ratio,
@@ -315,9 +371,38 @@ impl ParakeetModel {
         self.decoder.vocabulary()
     }
 
+    /// Prepares words for [`DecodingConfig::expected_words`]. Build the list
+    /// once and reuse it. It only works with models that share this model's
+    /// vocabulary.
+    ///
+    /// Fails if this isn't an RNNT model.
+    pub fn expected_words<S: AsRef<str>>(&self, words: &[S]) -> Result<ExpectedWords> {
+        let words = ExpectedWords::new(words, self.vocabulary());
+        self.check_expected_words(&words)?;
+        Ok(words)
+    }
+
+    fn check_expected_words(&self, words: &ExpectedWords) -> Result<()> {
+        if self.architecture != Architecture::Rnnt {
+            return Err(candle::Error::Msg(format!(
+                "expected words need an RNNT model, but the model is {:?}",
+                self.architecture
+            )));
+        }
+        if words.vocabulary_size() != self.vocabulary().len() {
+            return Err(candle::Error::Msg(
+                "the expected words were built for another model's vocabulary".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Fails if this model can't decode with `config`, before any audio is
     /// read or encoded.
     fn check_decoding(&self, config: &DecodingConfig) -> Result<()> {
+        if let Some(words) = &config.expected_words {
+            self.check_expected_words(words)?;
+        }
         match config.decoding {
             Decoding::Beam(_) if !self.architecture.supports_beam() => {
                 Err(candle::Error::Msg(format!(
@@ -550,7 +635,24 @@ fn quote_non_finite(json: &str) -> String {
 ///
 /// Read `config.json` with [`parse_config`], which accepts the non-finite
 /// numbers that NeMo configs can contain.
+///
+/// Weights keep the checkpoint's float32 values. To store them in 8 bits, use
+/// [`from_config_value_with_format`].
 pub fn from_config_value(config: serde_json::Value, vb: VarBuilder) -> Result<ParakeetModel> {
+    from_config_value_with_format(config, vb, WeightFormat::Float32)
+}
+
+/// Loads a model as [`from_config_value`] does, storing the encoder's weight
+/// matrices in `format`.
+///
+/// With [`WeightFormat::Q8`], each matrix is read and rounded on the CPU. So
+/// that no float32 copy takes device memory, back `vb` with files or CPU
+/// tensors.
+pub fn from_config_value_with_format(
+    config: serde_json::Value,
+    vb: VarBuilder,
+    format: WeightFormat,
+) -> Result<ParakeetModel> {
     let target = config
         .get("target")
         .and_then(|v| v.as_str())
@@ -587,8 +689,8 @@ pub fn from_config_value(config: serde_json::Value, vb: VarBuilder) -> Result<Pa
     let tr = time_ratio(&preprocessor, &encoder_args);
     let subsampling_factor = encoder_args.subsampling_factor.get();
     let device = vb.device().clone();
-    let encoder = Conformer::load(encoder_args, vb.pp("encoder"))?;
-    let decoder = decoder.load(&vb, tr)?;
+    let encoder = Conformer::load(encoder_args, format, vb.pp("encoder"))?;
+    let decoder = decoder.load(format, &vb, tr)?;
 
     Ok(ParakeetModel {
         architecture,
@@ -607,11 +709,12 @@ fn parse<T: serde::de::DeserializeOwned>(config: &serde_json::Value) -> Result<T
 fn load_transducer(
     decoder: &PredictArgs,
     joint: &JointArgs,
+    format: WeightFormat,
     vb: &VarBuilder,
 ) -> Result<Transducer> {
     Ok(Transducer {
-        predictor: PredictNetwork::load(decoder, vb.pp("decoder"))?,
-        joint: JointNetwork::load(joint, vb.pp("joint"))?,
+        predictor: PredictNetwork::load(decoder, format, vb.pp("decoder"))?,
+        joint: JointNetwork::load(joint, format, vb.pp("joint"))?,
     })
 }
 

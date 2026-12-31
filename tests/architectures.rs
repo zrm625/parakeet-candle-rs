@@ -430,6 +430,26 @@ fn tone_mel(model: &ParakeetModel) -> Tensor {
 }
 
 #[test]
+fn expected_words_need_an_rnnt_model() {
+    let rnnt = synthetic_model(Architecture::Rnnt, true);
+    let config = DecodingConfig {
+        expected_words: Some(rnnt.expected_words(&["word"]).unwrap()),
+        ..DecodingConfig::default()
+    };
+    rnnt.generate(&tone_mel(&rnnt), &config).unwrap();
+    for architecture in [Architecture::Tdt, Architecture::TdtCtc, Architecture::Ctc] {
+        let model = synthetic_model(architecture, true);
+        let errors = [
+            model.expected_words(&["word"]).map(drop),
+            model.generate(&tone_mel(&model), &config).map(drop),
+        ];
+        for error in errors.map(|result| result.unwrap_err().to_string()) {
+            assert!(error.contains("need an RNNT model"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn beam_search_on_rnnt_or_ctc_is_an_error() {
     // Beam search used to fall back to greedy decoding without a word.
     let beam = DecodingConfig {

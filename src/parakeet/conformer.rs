@@ -1,14 +1,13 @@
 use std::num::NonZeroUsize;
 
 use candle::{D, DType, ModuleT, Result, Tensor};
-use candle_nn::{
-    BatchNorm, Conv1d, Conv1dConfig, Conv2d, Conv2dConfig, LayerNorm, Linear, Module, VarBuilder,
-};
+use candle_nn::{BatchNorm, Conv2d, Conv2dConfig, LayerNorm, Linear, Module, VarBuilder};
 
 use crate::parakeet::attention::{
     MultiHeadAttention, RelPositionMultiHeadAttention, RelPositionalEncoding,
 };
 use crate::parakeet::cache::{CacheLike, ConformerCache};
+use crate::parakeet::linear::{WeightFormat, WeightedLinear};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct ConformerArgs {
@@ -131,20 +130,21 @@ fn layer_norm(size: usize, vb: VarBuilder) -> Result<LayerNorm> {
 
 #[derive(Debug, Clone)]
 struct FeedForward {
-    linear1: Linear,
-    linear2: Linear,
+    linear1: WeightedLinear,
+    linear2: WeightedLinear,
 }
 
 impl FeedForward {
-    fn load(d_model: usize, d_ff: usize, vb: VarBuilder) -> Result<Self> {
-        fn load_linear_maybe_bias(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
-            let weight = vb.get((out_dim, in_dim), "weight")?;
+    fn load(d_model: usize, d_ff: usize, format: WeightFormat, vb: VarBuilder) -> Result<Self> {
+        let load = |name: &str, in_dim: usize, out_dim: usize| {
+            let vb = vb.pp(name);
             let bias = optional_bias(&vb, "bias", out_dim)?;
-            Ok(Linear::new(weight, bias))
-        }
-
-        let linear1 = load_linear_maybe_bias(d_model, d_ff, vb.pp("linear1"))?;
-        let linear2 = load_linear_maybe_bias(d_ff, d_model, vb.pp("linear2"))?;
+            WeightedLinear::load(format, &vb, (out_dim, in_dim), bias, |vb| {
+                vb.get((out_dim, in_dim), "weight")
+            })
+        };
+        let linear1 = load("linear1", d_model, d_ff)?;
+        let linear2 = load("linear2", d_ff, d_model)?;
         Ok(Self { linear1, linear2 })
     }
 
@@ -155,12 +155,168 @@ impl FeedForward {
     }
 }
 
+/// A depthwise convolution over time: one filter per channel, stride 1.
+///
+/// Candle runs a grouped convolution as one convolution per group, which for
+/// a depthwise layer means one per channel. Those thousands of small calls
+/// took nearly all of the encoder's time. This computes the same sums one
+/// kernel tap at a time, over all channels at once.
+#[derive(Debug, Clone)]
+struct DepthwiseConv1d {
+    /// The `(C,)` weights of each kernel tap.
+    taps: Vec<Tensor>,
+    /// `(C,)`.
+    bias: Option<Tensor>,
+}
+
+impl DepthwiseConv1d {
+    /// `weight` is `(C, 1, K)` and `bias` is `(C,)`.
+    fn new(weight: &Tensor, bias: Option<Tensor>) -> Result<Self> {
+        let weight = weight.squeeze(1)?;
+        let taps = (0..weight.dim(1)?)
+            .map(|k| weight.narrow(1, k, 1)?.squeeze(1)?.contiguous())
+            .collect::<Result<_>>()?;
+        Ok(Self { taps, bias })
+    }
+
+    /// Maps `(B, T, C)` to `(B, T - K + 1, C)`. The caller pads.
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let (_, frames, _) = x.dims3()?;
+        let kernel = self.taps.len();
+        if kernel == 0 || frames < kernel {
+            return Err(candle::Error::Msg(format!(
+                "a depthwise kernel of {kernel} taps can't cover {frames} frames"
+            )));
+        }
+        let frames = frames - kernel + 1;
+        let mut sum = x.narrow(1, 0, frames)?.broadcast_mul(&self.taps[0])?;
+        for (k, tap) in self.taps.iter().enumerate().skip(1) {
+            sum = (sum + x.narrow(1, k, frames)?.broadcast_mul(tap)?)?;
+        }
+        match &self.bias {
+            Some(bias) => sum.broadcast_add(bias),
+            None => Ok(sum),
+        }
+    }
+}
+
+/// A strided depthwise convolution over time and frequency: one square filter
+/// per channel, computed one kernel tap at a time for the reason given on
+/// [`DepthwiseConv1d`].
+#[derive(Debug, Clone)]
+struct DepthwiseConv2d {
+    /// The `(C, 1, 1)` weights of each kernel tap, row by row.
+    taps: Vec<Vec<Tensor>>,
+    /// `(C, 1, 1)`.
+    bias: Tensor,
+    stride: usize,
+    padding: usize,
+}
+
+impl DepthwiseConv2d {
+    /// `weight` is `(C, 1, K, K)` and `bias` is `(C,)`.
+    fn new(weight: &Tensor, bias: &Tensor, stride: usize, padding: usize) -> Result<Self> {
+        let (_, _, kernel, _) = weight.dims4()?;
+        let taps = (0..kernel)
+            .map(|row| {
+                (0..kernel)
+                    .map(|col| weight.narrow(2, row, 1)?.narrow(3, col, 1)?.squeeze(3))
+                    .collect()
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            taps,
+            bias: bias.reshape(((), 1, 1))?,
+            stride,
+            padding,
+        })
+    }
+
+    /// Maps `(B, C, T, F)` to `(B, C, T', F')` with
+    /// `T' = (T + 2 * padding - K) / stride + 1`, and `F'` likewise.
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let (batch, channels, frames, bands) = x.dims4()?;
+        let kernel = self.taps.len();
+        let reads = |len: usize| -> Result<Vec<TapReads>> {
+            (0..kernel)
+                .map(|tap| TapReads::new(len, kernel, tap, self.stride, self.padding))
+                .collect()
+        };
+        let (rows, columns) = (reads(frames)?, reads(bands)?);
+        let flat = x.flatten_from(2)?;
+        let mut sum: Option<Tensor> = None;
+        for (row, taps) in rows.iter().zip(&self.taps) {
+            for (column, tap) in columns.iter().zip(taps) {
+                let index: Vec<u32> = row
+                    .inside
+                    .iter()
+                    .flat_map(|r| column.inside.iter().map(move |c| (r * bands + c) as u32))
+                    .collect();
+                // Padding the selection instead of the input avoids copying
+                // the whole input, which is the encoder's largest tensor.
+                let mut term = flat
+                    .index_select(&Tensor::new(index, x.device())?, 2)?
+                    .reshape((batch, channels, row.inside.len(), column.inside.len()))?
+                    .broadcast_mul(tap)?;
+                term = column.pad(&term, 3)?;
+                term = row.pad(&term, 2)?;
+                sum = Some(match sum {
+                    Some(sum) => (sum + term)?,
+                    None => term,
+                });
+            }
+        }
+        sum.ok_or_else(|| candle::Error::Msg("empty depthwise kernel".to_string()))?
+            .broadcast_add(&self.bias)
+    }
+}
+
+/// The input positions one kernel tap reads along one axis, in output order.
+/// The first `before` and last `after` outputs read padding instead.
+struct TapReads {
+    before: usize,
+    inside: Vec<usize>,
+    after: usize,
+}
+
+impl TapReads {
+    fn new(len: usize, kernel: usize, tap: usize, stride: usize, padding: usize) -> Result<Self> {
+        let last = (len + 2 * padding).checked_sub(kernel).ok_or_else(|| {
+            candle::Error::Msg(format!(
+                "a depthwise kernel of {kernel} taps can't cover {len} positions"
+            ))
+        })?;
+        let mut reads = Self {
+            before: 0,
+            inside: Vec::with_capacity(last / stride + 1),
+            after: 0,
+        };
+        for position in (tap..=last + tap).step_by(stride) {
+            match position.checked_sub(padding) {
+                None => reads.before += 1,
+                Some(position) if position >= len => reads.after += 1,
+                Some(position) => reads.inside.push(position),
+            }
+        }
+        Ok(reads)
+    }
+
+    /// Adds zeros along `dim` for the outputs that read padding.
+    fn pad(&self, x: &Tensor, dim: usize) -> Result<Tensor> {
+        if self.before + self.after == 0 {
+            return Ok(x.clone());
+        }
+        x.pad_with_zeros(dim, self.before, self.after)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Convolution {
-    pointwise_conv1: Conv1d,
-    depthwise_conv: Conv1d,
+    /// The pointwise convolutions, as the matrix products they are.
+    pointwise_conv1: WeightedLinear,
+    depthwise_conv: DepthwiseConv1d,
     batch_norm: BatchNorm,
-    pointwise_conv2: Conv1d,
+    pointwise_conv2: WeightedLinear,
     padding: usize,
 }
 
@@ -181,31 +337,17 @@ pub(crate) fn load_conv1d_weight(
 }
 
 impl Convolution {
-    fn load(args: &ConformerArgs, vb: VarBuilder) -> Result<Self> {
+    fn load(args: &ConformerArgs, format: WeightFormat, vb: VarBuilder) -> Result<Self> {
         let padding = (args.conv_kernel_size - 1) / 2;
-        let cfg_pw = Conv1dConfig {
-            padding: 0,
-            stride: 1,
-            groups: 1,
-            dilation: 1,
-            cudnn_fwd_algo: None,
+        let d_model = args.d_model;
+        let pointwise = |name: &str, out_ch: usize| {
+            let bias = optional_bias(&vb, &format!("{name}.bias"), out_ch)?;
+            WeightedLinear::load(format, &vb, (out_ch, d_model), bias, |vb| {
+                load_conv1d_weight(&vb, &format!("{name}.weight"), out_ch, d_model, 1)?.squeeze(2)
+            })
         };
-        let cfg_dw = Conv1dConfig {
-            padding: 0,
-            stride: 1,
-            groups: args.d_model,
-            dilation: 1,
-            cudnn_fwd_algo: None,
-        };
-        let pw1_w = load_conv1d_weight(
-            &vb,
-            "pointwise_conv1.weight",
-            args.d_model * 2,
-            args.d_model,
-            1,
-        )?;
-        let pw1_b = optional_bias(&vb, "pointwise_conv1.bias", args.d_model * 2)?;
-        let pointwise_conv1 = Conv1d::new(pw1_w, pw1_b, cfg_pw);
+        let pointwise_conv1 = pointwise("pointwise_conv1", 2 * d_model)?;
+        let pointwise_conv2 = pointwise("pointwise_conv2", d_model)?;
 
         let dw_w = load_conv1d_weight(
             &vb,
@@ -215,14 +357,9 @@ impl Convolution {
             args.conv_kernel_size,
         )?;
         let dw_b = optional_bias(&vb, "depthwise_conv.bias", args.d_model)?;
-        let depthwise_conv = Conv1d::new(dw_w, dw_b, cfg_dw);
+        let depthwise_conv = DepthwiseConv1d::new(&dw_w, dw_b)?;
 
         let batch_norm = candle_nn::batch_norm(args.d_model, 1e-5, vb.pp("batch_norm"))?;
-
-        let pw2_w =
-            load_conv1d_weight(&vb, "pointwise_conv2.weight", args.d_model, args.d_model, 1)?;
-        let pw2_b = optional_bias(&vb, "pointwise_conv2.bias", args.d_model)?;
-        let pointwise_conv2 = Conv1d::new(pw2_w, pw2_b, cfg_pw);
 
         Ok(Self {
             pointwise_conv1,
@@ -234,9 +371,7 @@ impl Convolution {
     }
 
     fn forward(&self, x: &Tensor, cache: Option<&mut dyn CacheLike>) -> Result<Tensor> {
-        let mut x = x.transpose(1, 2)?; // (B, C, T)
-        x = self.pointwise_conv1.forward(&x)?; // (B, 2C, T)
-        x = x.transpose(1, 2)?; // (B, T, 2C)
+        let x = self.pointwise_conv1.forward(x)?; // (B, T, 2C)
         let (_, _, c2) = x.dims3()?;
         let c = c2 / 2;
         let a = x.narrow(2, 0, c)?;
@@ -250,12 +385,11 @@ impl Convolution {
             x = x.pad_with_zeros(D::Minus2, self.padding, self.padding)?;
         }
 
-        x = x.transpose(1, 2)?; // (B, C, T)
         x = self.depthwise_conv.forward(&x)?;
-        x = self.batch_norm.forward_t(&x, false)?;
-        x = x.silu()?;
-        x = self.pointwise_conv2.forward(&x)?;
-        x.transpose(1, 2)
+        // The batch norm takes channels second.
+        x = self.batch_norm.forward_t(&x.transpose(1, 2)?, false)?;
+        x = x.transpose(1, 2)?.silu()?;
+        self.pointwise_conv2.forward(&x)
     }
 }
 
@@ -346,10 +480,18 @@ fn build_local_attn_mask(
 }
 
 impl ConformerBlock {
-    fn load(args: &ConformerArgs, attention: SelfAttentionKind, vb: VarBuilder) -> Result<Self> {
+    fn load(
+        args: &ConformerArgs,
+        attention: SelfAttentionKind,
+        layer_idx: usize,
+        format: WeightFormat,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let ffn_fmt = format.for_layer(layer_idx, args.n_layers, true);
+        let non_ffn_fmt = format.for_layer(layer_idx, args.n_layers, false);
         let ff_hidden_dim = args.d_model * args.ff_expansion_factor;
         let norm_ff1 = layer_norm(args.d_model, vb.pp("norm_feed_forward1"))?;
-        let ff1 = FeedForward::load(args.d_model, ff_hidden_dim, vb.pp("feed_forward1"))?;
+        let ff1 = FeedForward::load(args.d_model, ff_hidden_dim, ffn_fmt, vb.pp("feed_forward1"))?;
 
         let norm_self_att = layer_norm(args.d_model, vb.pp("norm_self_att"))?;
         let self_attn = match attention {
@@ -358,6 +500,7 @@ impl ConformerBlock {
                     args.n_heads,
                     args.d_model,
                     args.use_bias,
+                    non_ffn_fmt,
                     vb.pp("self_attn"),
                 )?,
                 local,
@@ -366,15 +509,16 @@ impl ConformerBlock {
                 args.n_heads,
                 args.d_model,
                 true,
+                non_ffn_fmt,
                 vb.pp("self_attn"),
             )?),
         };
 
         let norm_conv = layer_norm(args.d_model, vb.pp("norm_conv"))?;
-        let conv = Convolution::load(args, vb.pp("conv"))?;
+        let conv = Convolution::load(args, non_ffn_fmt, vb.pp("conv"))?;
 
         let norm_ff2 = layer_norm(args.d_model, vb.pp("norm_feed_forward2"))?;
-        let ff2 = FeedForward::load(args.d_model, ff_hidden_dim, vb.pp("feed_forward2"))?;
+        let ff2 = FeedForward::load(args.d_model, ff_hidden_dim, ffn_fmt, vb.pp("feed_forward2"))?;
 
         let norm_out = layer_norm(args.d_model, vb.pp("norm_out"))?;
 
@@ -449,10 +593,16 @@ impl ConformerBlock {
     }
 }
 
+/// The most output frames subsampled at once. The first convolution's output
+/// is by far the largest tensor in the encoder, so long inputs run in parts.
+const PART_FRAMES: usize = 16;
+
 #[derive(Debug, Clone)]
 struct DwStridingSubsampling {
-    conv: Vec<Conv2d>,
-    out: Linear,
+    conv_in: Conv2d,
+    /// A depthwise and a pointwise convolution for each later stage.
+    stages: Vec<(DepthwiseConv2d, Conv2d)>,
+    out: WeightedLinear,
     stride: usize,
     kernel_size: usize,
     padding: usize,
@@ -460,7 +610,7 @@ struct DwStridingSubsampling {
 }
 
 impl DwStridingSubsampling {
-    fn load(args: &ConformerArgs, vb: VarBuilder) -> Result<Self> {
+    fn load(args: &ConformerArgs, format: WeightFormat, vb: VarBuilder) -> Result<Self> {
         fn try_load_conv2d_weight(
             vb: &VarBuilder,
             name: &str,
@@ -512,89 +662,48 @@ impl DwStridingSubsampling {
         let kernel_size = 3;
         let padding = (kernel_size - 1) / 2;
 
-        let mut conv = Vec::new();
-        let mut in_channels = 1;
+        let channels = args.subsampling_conv_channels;
         let mut final_freq_dim = args.feat_in;
         for _ in 0..sampling_num {
             final_freq_dim = ((final_freq_dim + 2 * padding - kernel_size) / stride) + 1;
         }
-        let cfg = Conv2dConfig {
-            padding,
-            stride,
-            groups: 1,
-            dilation: 1,
-            cudnn_fwd_algo: None,
-        };
-        let first_w = load_conv2d_weight(
-            &vb,
-            "conv.0.weight",
-            None,
-            args.subsampling_conv_channels,
-            in_channels,
-            kernel_size,
-        )?;
-        let first_b = load_conv_bias(&vb, "conv.0.bias", None, args.subsampling_conv_channels)?;
-        conv.push(Conv2d::new(first_w, Some(first_b), cfg));
-        in_channels = args.subsampling_conv_channels;
-
-        for i in 0..(sampling_num - 1) {
-            let dw_name = format!("conv.{}", 2 + i * 3);
-            let dw_w = load_conv2d_weight(
-                &vb,
-                format!("{dw_name}.weight").as_str(),
-                Some(dw_name.as_str()),
-                in_channels,
-                1,
-                kernel_size,
-            )?;
-            let dw_b = load_conv_bias(
-                &vb,
-                format!("{dw_name}.bias").as_str(),
-                Some(dw_name.as_str()),
-                in_channels,
-            )?;
-            let dw_cfg = Conv2dConfig {
+        let conv_in = Conv2d::new(
+            load_conv2d_weight(&vb, "conv.0.weight", None, channels, 1, kernel_size)?,
+            Some(load_conv_bias(&vb, "conv.0.bias", None, channels)?),
+            Conv2dConfig {
                 padding,
                 stride,
-                groups: in_channels,
-                dilation: 1,
-                cudnn_fwd_algo: None,
-            };
-            conv.push(Conv2d::new(dw_w, Some(dw_b), dw_cfg));
+                ..Conv2dConfig::default()
+            },
+        );
 
-            let pw_name = format!("conv.{}", 2 + i * 3 + 1);
-            let pw_w = load_conv2d_weight(
-                &vb,
-                format!("{pw_name}.weight").as_str(),
-                Some(pw_name.as_str()),
-                args.subsampling_conv_channels,
-                in_channels,
-                1,
-            )?;
-            let pw_b = load_conv_bias(
-                &vb,
-                format!("{pw_name}.bias").as_str(),
-                Some(pw_name.as_str()),
-                args.subsampling_conv_channels,
-            )?;
-            let pw_cfg = Conv2dConfig {
-                padding: 0,
-                stride: 1,
-                groups: 1,
-                dilation: 1,
-                cudnn_fwd_algo: None,
+        let mut stages = Vec::new();
+        for i in 0..(sampling_num - 1) {
+            let load = |idx: usize, in_ch: usize, k: usize| -> Result<(Tensor, Tensor)> {
+                let name = format!("conv.{idx}");
+                let weight = format!("{name}.weight");
+                let bias = format!("{name}.bias");
+                Ok((
+                    load_conv2d_weight(&vb, &weight, Some(&name), channels, in_ch, k)?,
+                    load_conv_bias(&vb, &bias, Some(&name), channels)?,
+                ))
             };
-            conv.push(Conv2d::new(pw_w, Some(pw_b), pw_cfg));
+            let (weight, bias) = load(2 + i * 3, 1, kernel_size)?;
+            let depthwise = DepthwiseConv2d::new(&weight, &bias, stride, padding)?;
+            let (weight, bias) = load(2 + i * 3 + 1, channels, 1)?;
+            let pointwise = Conv2d::new(weight, Some(bias), Conv2dConfig::default());
+            stages.push((depthwise, pointwise));
         }
 
-        let out = candle_nn::linear(
-            args.subsampling_conv_channels * final_freq_dim,
-            args.d_model,
-            vb.pp("out"),
-        )?;
+        let vb = vb.pp("out");
+        let bias = vb.get(args.d_model, "bias")?;
+        let shape = (args.d_model, channels * final_freq_dim);
+        let out =
+            WeightedLinear::load(format, &vb, shape, Some(bias), |vb| vb.get(shape, "weight"))?;
 
         Ok(Self {
-            conv,
+            conv_in,
+            stages,
             out,
             stride,
             kernel_size,
@@ -614,18 +723,37 @@ impl DwStridingSubsampling {
         }
         lengths = lengths.to_dtype(DType::I64)?;
 
-        let mut x = x.unsqueeze(1)?; // (B, 1, T, F)
-        for (idx, conv) in self.conv.iter().enumerate() {
-            x = conv.forward(&x)?;
-            if idx == 0 || idx % 2 == 0 {
-                x = x.relu()?;
-            }
+        let factor = self.stride.pow(self.sampling_num as u32);
+        let frames = x.dim(1)?;
+        let mut parts = Vec::with_capacity(frames.div_ceil(factor * PART_FRAMES));
+        for start in (0..frames.div_ceil(factor)).step_by(PART_FRAMES) {
+            // Output frame `i` reads input frames `factor * i - (factor - 1)`
+            // to `factor * i + (factor - 1)`. Start a part one output frame
+            // early so that it reads the frames before it rather than
+            // padding, then drop that output frame.
+            let warmup = start.min(1);
+            let first = factor * (start - warmup);
+            let last = (factor * (start + PART_FRAMES)).min(frames);
+            let part = self.forward_part(&x.narrow(1, first, last - first)?)?;
+            parts.push(part.narrow(1, warmup, part.dim(1)? - warmup)?);
+        }
+        let x = match parts.len() {
+            1 => parts.swap_remove(0),
+            _ => Tensor::cat(&parts, 1)?,
+        };
+        Ok((x, lengths))
+    }
+
+    /// Maps `(B, T, F)` to `(B, T', d_model)`, treating it as a whole input.
+    fn forward_part(&self, x: &Tensor) -> Result<Tensor> {
+        let x = x.unsqueeze(1)?; // (B, 1, T, F)
+        let mut x = self.conv_in.forward(&x)?.relu()?;
+        for (depthwise, pointwise) in &self.stages {
+            x = pointwise.forward(&depthwise.forward(&x)?)?.relu()?;
         }
         let x = x.transpose(1, 2)?; // (B, T, C, F)
         let (b, t, c, f) = x.dims4()?;
-        let x = x.reshape((b, t, c * f))?;
-        let x = self.out.forward(&x)?;
-        Ok((x, lengths))
+        self.out.forward(&x.reshape((b, t, c * f))?)
     }
 }
 
@@ -644,7 +772,7 @@ pub(crate) struct Conformer {
 }
 
 impl Conformer {
-    pub(crate) fn load(args: ConformerArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: ConformerArgs, format: WeightFormat, vb: VarBuilder) -> Result<Self> {
         args.validate_attention_dimensions()?;
         let device = vb.device().clone();
         let attention = SelfAttentionKind::from_config(
@@ -663,7 +791,11 @@ impl Conformer {
 
         let pre_encode = if args.subsampling_factor.stages() > 0 {
             if args.subsampling == "dw_striding" && !args.causal_downsampling {
-                PreEncode::Subsampling(DwStridingSubsampling::load(&args, vb.pp("pre_encode"))?)
+                PreEncode::Subsampling(DwStridingSubsampling::load(
+                    &args,
+                    format,
+                    vb.pp("pre_encode"),
+                )?)
             } else {
                 return Err(candle::Error::Msg(
                     "unsupported subsampling type".to_string(),
@@ -682,6 +814,8 @@ impl Conformer {
             layers.push(ConformerBlock::load(
                 &args,
                 attention,
+                i,
+                format,
                 vb.pp(format!("layers.{i}")),
             )?);
         }
@@ -766,6 +900,118 @@ impl Conformer {
 mod tests {
     use super::*;
 
+    fn random(shape: impl Into<candle::Shape>) -> Tensor {
+        Tensor::randn(0f32, 1.0, shape, &candle::Device::Cpu).unwrap()
+    }
+
+    fn assert_close(actual: &Tensor, expected: &Tensor) {
+        assert_eq!(actual.dims(), expected.dims());
+        let max_abs = (actual - expected)
+            .and_then(|d| d.abs()?.flatten_all()?.max(0)?.to_vec0::<f32>())
+            .unwrap();
+        assert!(max_abs <= 1e-5, "max_abs {max_abs}");
+    }
+
+    #[test]
+    fn subsampling_in_parts_matches_a_single_pass() {
+        let (channels, features) = (2, 16);
+        let conv = |in_channels, kernel| {
+            Conv2d::new(
+                random((channels, in_channels, kernel, kernel)),
+                Some(random(channels)),
+                Conv2dConfig::default(),
+            )
+        };
+        let depthwise =
+            || DepthwiseConv2d::new(&random((channels, 1, 3, 3)), &random(channels), 2, 1).unwrap();
+        let conv_in = Conv2d::new(
+            random((channels, 1, 3, 3)),
+            Some(random(channels)),
+            Conv2dConfig {
+                padding: 1,
+                stride: 2,
+                ..Conv2dConfig::default()
+            },
+        );
+        let out = Linear::new(random((3, channels * features / 8)), None);
+        let subsampling = DwStridingSubsampling {
+            conv_in,
+            stages: vec![
+                (depthwise(), conv(channels, 1)),
+                (depthwise(), conv(channels, 1)),
+            ],
+            out: WeightedLinear::Float32(out),
+            stride: 2,
+            kernel_size: 3,
+            padding: 1,
+            sampling_num: 3,
+        };
+        let part = 8 * PART_FRAMES;
+        for frames in [1, part - 1, part, part + 1, 2 * part + 13] {
+            let x = random((2, frames, features));
+            let lengths = Tensor::new(&[frames as i64; 2], x.device()).unwrap();
+            let (actual, lengths) = subsampling.forward(&x, &lengths).unwrap();
+            let expected = subsampling.forward_part(&x).unwrap();
+            // Random weights give large outputs, and rounding grows with them.
+            let scale = expected
+                .abs()
+                .and_then(|x| x.max_all()?.to_scalar::<f32>())
+                .unwrap()
+                .max(1.0) as f64;
+            assert_close(&(&actual / scale).unwrap(), &(expected / scale).unwrap());
+            assert_eq!(
+                lengths.to_vec1::<i64>().unwrap(),
+                [actual.dim(1).unwrap() as i64; 2]
+            );
+        }
+    }
+
+    #[test]
+    fn depthwise_conv1d_matches_a_grouped_convolution() {
+        let (channels, kernel) = (6, 5);
+        let weight = random((channels, 1, kernel));
+        for bias in [None, Some(random(channels))] {
+            let conv = DepthwiseConv1d::new(&weight, bias.clone()).unwrap();
+            for frames in [kernel, 12] {
+                let x = random((2, frames, channels));
+                let mut expected = x
+                    .transpose(1, 2)
+                    .and_then(|x| x.conv1d(&weight, 0, 1, 1, channels)?.transpose(1, 2))
+                    .unwrap();
+                if let Some(bias) = &bias {
+                    expected = expected.broadcast_add(bias).unwrap();
+                }
+                assert_close(&conv.forward(&x).unwrap(), &expected);
+            }
+            let short = random((2, kernel - 1, channels));
+            assert!(conv.forward(&short).is_err());
+        }
+    }
+
+    #[test]
+    fn depthwise_conv2d_matches_a_grouped_convolution() {
+        let (channels, kernel) = (4, 3);
+        let weight = random((channels, 1, kernel, kernel));
+        let bias = random(channels);
+        // Odd and even sizes, down to one frame that only reads padding on
+        // both sides.
+        for (frames, bands) in [(1, 8), (2, 7), (9, 8), (10, 5)] {
+            for (stride, padding) in [(1, 0), (2, 1), (2, 2)] {
+                let x = random((2, channels, frames, bands));
+                let conv = DepthwiseConv2d::new(&weight, &bias, stride, padding).unwrap();
+                if frames + 2 * padding < kernel {
+                    assert!(conv.forward(&x).is_err());
+                    continue;
+                }
+                let expected = x
+                    .conv2d(&weight, padding, stride, 1, channels)
+                    .and_then(|y| y.broadcast_add(&bias.reshape((channels, 1, 1))?))
+                    .unwrap();
+                assert_close(&conv.forward(&x).unwrap(), &expected);
+            }
+        }
+    }
+
     #[test]
     fn feed_forward_loads_each_bias_only_if_present() {
         let device = &candle::Device::Cpu;
@@ -778,9 +1024,9 @@ mod tests {
         .map(|(name, tensor)| (name.to_string(), tensor.unwrap()))
         .collect();
         let vb = VarBuilder::from_tensors(weights, DType::F32, device);
-        let ff = FeedForward::load(2, 4, vb).unwrap();
-        assert!(ff.linear1.bias().is_some());
-        assert!(ff.linear2.bias().is_none());
+        let ff = FeedForward::load(2, 4, WeightFormat::Float32, vb).unwrap();
+        assert!(ff.linear1.has_bias());
+        assert!(!ff.linear2.has_bias());
     }
 
     #[test]
@@ -881,7 +1127,7 @@ mod tests {
         }))
         .unwrap();
         let vb = VarBuilder::zeros(DType::F32, &candle::Device::Cpu);
-        Conformer::load(args, vb).unwrap()
+        Conformer::load(args, WeightFormat::Float32, vb).unwrap()
     }
 
     #[test]

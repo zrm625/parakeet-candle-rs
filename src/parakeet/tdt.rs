@@ -9,7 +9,7 @@ use candle_nn::ops::log_softmax;
 
 use crate::parakeet::alignment::AlignedToken;
 use crate::parakeet::decoder::{
-    Decoder, DecoderState, Transducer, WindowEnd, confidence_from_logits,
+    Decoder, DecoderState, GreedySteps, Transducer, WindowEnd, argmax, confidence_from_logits,
 };
 use crate::parakeet::model::{Decoding, DecodingConfig};
 use crate::parakeet::tokenizer;
@@ -254,23 +254,21 @@ impl TdtDecoder {
         let mut hypothesis = Vec::new();
         let mut step = start;
         let mut new_symbols = 0usize;
-        let mut state = state.clone();
+        let mut steps = GreedySteps::new(&self.transducer, feature, state)?;
 
         while step < length {
             let step_before = step;
-            let out = self.transducer.step(&state, &feature.narrow(1, step, 1)?)?;
+            let logits = steps.logits(step)?;
+            let (token_logits, duration_logits) = logits.split_at(vocab_size);
 
-            let token_logits = out.joint_out.i((0, 0, 0, 0..vocab_size))?;
-            let duration_logits = out.joint_out.i((0, 0, 0, vocab_size..))?;
-
-            let pred_token = token_logits.argmax(D::Minus1)?.to_vec0::<u32>()? as usize;
+            let pred_token = argmax(token_logits);
             // In range: the joint has one extra output per duration.
-            let decision = duration_logits.argmax(D::Minus1)?.to_vec0::<u32>()? as usize;
+            let decision = argmax(duration_logits);
             let duration = self.durations[decision];
             let is_blank = pred_token == blank;
 
             if !is_blank {
-                let confidence = confidence_from_logits(&token_logits, vocab_size)?;
+                let confidence = confidence_from_logits(token_logits, vocab_size);
                 hypothesis.push(AlignedToken::new(
                     pred_token,
                     tokenizer::token_text(pred_token, &self.vocabulary)?,
@@ -278,7 +276,7 @@ impl TdtDecoder {
                     duration as f64 * tr,
                     confidence,
                 ));
-                state = out.emit(pred_token);
+                steps.emit(pred_token)?;
                 new_symbols += 1;
             }
 
@@ -298,7 +296,7 @@ impl TdtDecoder {
             );
         }
 
-        Ok((hypothesis, step, state))
+        Ok((hypothesis, step, steps.into_state()))
     }
 
     /// Returns the best hypothesis that has consumed every frame, searching

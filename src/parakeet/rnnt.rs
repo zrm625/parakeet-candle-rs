@@ -1,14 +1,21 @@
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 
-use candle::{D, DType, IndexOp, Result, Tensor};
-use candle_nn::{Embedding, Linear, Module, VarBuilder};
+use candle::{D, DType, Result, Tensor};
+#[cfg(test)]
+use candle_nn::Linear;
+use candle_nn::{Embedding, Module, VarBuilder};
 
 use crate::parakeet::alignment::AlignedToken;
 use crate::parakeet::decoder::{
-    Decoder, DecoderState, Transducer, WindowEnd, confidence_from_logits,
+    Decoder, DecoderState, GreedySteps, Prediction, Transducer, WindowEnd, argmax,
+    confidence_from_logits,
 };
-use crate::parakeet::model::DecodingConfig;
+use crate::parakeet::linear::{WeightFormat, WeightedLinear};
+use crate::parakeet::model::{DecodingConfig, RnntBeamConfig};
 use crate::parakeet::tokenizer;
+use crate::parakeet::words::{Emission, Position};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct PredictNetworkArgs {
@@ -55,9 +62,8 @@ pub(crate) struct JointArgs {
 /// is all the gate computation needs.
 #[derive(Debug, Clone)]
 struct LstmLayer {
-    w_ih: Tensor,
-    w_hh: Tensor,
-    bias: Tensor,
+    w_ih: WeightedLinear,
+    w_hh: WeightedLinear,
 }
 
 impl LstmLayer {
@@ -75,43 +81,65 @@ impl LstmLayer {
         input_size: usize,
         hidden_size: usize,
         layer_idx: usize,
+        format: WeightFormat,
         vb: VarBuilder,
     ) -> Result<Self> {
+        // Keep decoder LSTM at least Q8_0 (tiny compared to encoder, very sensitive).
+        let lstm_fmt = if format.is_quantized() {
+            WeightFormat::Q8
+        } else {
+            WeightFormat::Float32
+        };
         let gates = 4 * hidden_size;
         let vb_mlx = vb.pp("lstm").pp(layer_idx);
         if vb_mlx.contains_tensor("Wx") {
-            let mlx = |name: &str| [(vb_mlx.clone(), name.to_string())];
-            return Ok(Self {
-                w_ih: load_weight(&mlx("Wx"), gates, input_size)?,
-                w_hh: load_weight(&mlx("Wh"), gates, hidden_size)?,
-                bias: load_bias(&mlx("bias"), gates)?,
-            });
+            let bias = load_bias(&[(vb_mlx.clone(), "bias".to_string())], gates)?;
+            let w_ih =
+                WeightedLinear::load(lstm_fmt, &vb_mlx, (gates, input_size), Some(bias), |vb| {
+                    load_weight(&[(vb, "Wx".to_string())], gates, input_size)
+                })?;
+            let w_hh = WeightedLinear::load(lstm_fmt, &vb_mlx, (gates, hidden_size), None, |vb| {
+                load_weight(&[(vb, "Wh".to_string())], gates, hidden_size)
+            })?;
+            return Ok(Self { w_ih, w_hh });
         }
 
-        let vb_layer = vb.pp(format!("layer_{layer_idx}"));
-        let pytorch = |base: &str| {
+        fn pytorch_candidates<'v>(
+            base: &str,
+            layer_idx: usize,
+            base_vb: &VarBuilder<'v>,
+        ) -> [(VarBuilder<'v>, String); 4] {
             let indexed = format!("{base}_l{layer_idx}");
+            let layer_vb = base_vb.pp(format!("layer_{layer_idx}"));
             [
-                (vb_layer.clone(), base.to_string()),
-                (vb_layer.clone(), indexed.clone()),
-                (vb.clone(), indexed),
-                (vb.clone(), base.to_string()),
+                (layer_vb.clone(), base.to_string()),
+                (layer_vb, indexed.clone()),
+                (base_vb.clone(), indexed),
+                (base_vb.clone(), base.to_string()),
             ]
-        };
-        let w_ih = load_weight(&pytorch("weight_ih"), gates, input_size)?;
-        let w_hh = load_weight(&pytorch("weight_hh"), gates, hidden_size)?;
-        let b_ih = load_bias(&pytorch("bias_ih"), gates)?;
-        let b_hh = load_bias(&pytorch("bias_hh"), gates)?;
-        Ok(Self {
-            w_ih,
-            w_hh,
-            bias: (b_ih + b_hh)?,
-        })
+        }
+        let b_ih = load_bias(&pytorch_candidates("bias_ih", layer_idx, &vb), gates)?;
+        let b_hh = load_bias(&pytorch_candidates("bias_hh", layer_idx, &vb), gates)?;
+        let bias = (b_ih + b_hh)?;
+        let w_ih = WeightedLinear::load(lstm_fmt, &vb, (gates, input_size), Some(bias), |vb| {
+            load_weight(
+                &pytorch_candidates("weight_ih", layer_idx, &vb),
+                gates,
+                input_size,
+            )
+        })?;
+        let w_hh = WeightedLinear::load(lstm_fmt, &vb, (gates, hidden_size), None, |vb| {
+            load_weight(
+                &pytorch_candidates("weight_hh", layer_idx, &vb),
+                gates,
+                hidden_size,
+            )
+        })?;
+        Ok(Self { w_ih, w_hh })
     }
 
     fn forward(&self, x: &Tensor, h: &Tensor, c: &Tensor) -> Result<(Tensor, Tensor)> {
-        let gates = x.matmul(&self.w_ih.t()?)?.broadcast_add(&self.bias)?;
-        let gates = gates.broadcast_add(&h.matmul(&self.w_hh.t()?)?)?;
+        let gates = (self.w_ih.forward(x)? + self.w_hh.forward(h)?)?;
         let chunks = gates.chunk(4, D::Minus1)?;
         let i = candle_nn::ops::sigmoid(&chunks[0])?;
         let f = candle_nn::ops::sigmoid(&chunks[1])?;
@@ -184,6 +212,7 @@ impl Lstm {
         hidden_size: usize,
         num_layers: usize,
         batch_first: bool,
+        format: WeightFormat,
         vb: VarBuilder,
     ) -> Result<Self> {
         if !batch_first {
@@ -194,7 +223,13 @@ impl Lstm {
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             let in_size = if i == 0 { input_size } else { hidden_size };
-            layers.push(LstmLayer::load(in_size, hidden_size, i, vb.clone())?);
+            layers.push(LstmLayer::load(
+                in_size,
+                hidden_size,
+                i,
+                format,
+                vb.clone(),
+            )?);
         }
         Ok(Self {
             layers,
@@ -260,7 +295,7 @@ pub(crate) struct PredictNetwork {
 }
 
 impl PredictNetwork {
-    pub(crate) fn load(args: &PredictArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: &PredictArgs, format: WeightFormat, vb: VarBuilder) -> Result<Self> {
         let vocab = if args.blank_as_pad {
             args.vocab_size + 1
         } else {
@@ -278,6 +313,7 @@ impl PredictNetwork {
             hidden_size,
             args.prednet.pred_rnn_layers,
             true,
+            format,
             vb.pp("prediction").pp("dec_rnn"),
         )?;
         Ok(Self {
@@ -315,29 +351,40 @@ impl PredictNetwork {
 
 #[derive(Debug, Clone)]
 pub(crate) struct JointNetwork {
-    pred: Linear,
-    enc: Linear,
+    pred: WeightedLinear,
+    enc: WeightedLinear,
     activation: JointActivation,
-    out: Linear,
+    out: WeightedLinear,
 }
 
 impl JointNetwork {
-    pub(crate) fn load(args: &JointArgs, vb: VarBuilder) -> Result<Self> {
+    pub(crate) fn load(args: &JointArgs, format: WeightFormat, vb: VarBuilder) -> Result<Self> {
+        let joint_fmt = if format.is_quantized() {
+            WeightFormat::Q8
+        } else {
+            WeightFormat::Float32
+        };
+        let load_lin = |vb: VarBuilder, in_d: usize, out_d: usize| -> Result<WeightedLinear> {
+            let bias = vb.get(out_d, "bias")?;
+            WeightedLinear::load(joint_fmt, &vb, (out_d, in_d), Some(bias), |vb| {
+                vb.get((out_d, in_d), "weight")
+            })
+        };
         let num_classes = args.num_classes + 1 + args.num_extra_outputs;
-        let pred = candle_nn::linear(
+        let pred = load_lin(
+            vb.pp("pred"),
             args.jointnet.pred_hidden,
             args.jointnet.joint_hidden,
-            vb.pp("pred"),
         )?;
-        let enc = candle_nn::linear(
+        let enc = load_lin(
+            vb.pp("enc"),
             args.jointnet.encoder_hidden,
             args.jointnet.joint_hidden,
-            vb.pp("enc"),
         )?;
-        let out = candle_nn::linear(
+        let out = load_lin(
+            vb.pp("joint_net").pp(2),
             args.jointnet.joint_hidden,
             num_classes,
-            vb.pp("joint_net").pp(2),
         )?;
         Ok(Self {
             pred,
@@ -347,9 +394,21 @@ impl JointNetwork {
         })
     }
 
-    pub(crate) fn forward(&self, enc: &Tensor, pred: &Tensor) -> Result<Tensor> {
-        let enc = self.enc.forward(enc)?;
-        let pred = self.pred.forward(pred)?;
+    /// Projects encoder features to the joint's hidden width, for
+    /// [`join`](Self::join). Each frame is projected on its own, so a whole
+    /// window can be projected once instead of frame by frame.
+    pub(crate) fn project_encoder(&self, enc: &Tensor) -> Result<Tensor> {
+        self.enc.forward(enc)
+    }
+
+    /// Projects the prediction network's output, for [`join`](Self::join).
+    pub(crate) fn project_prediction(&self, pred: &Tensor) -> Result<Tensor> {
+        self.pred.forward(pred)
+    }
+
+    /// The logits for projected encoder features `(B, T, H)` and a projected
+    /// prediction `(B, U, H)`, shaped `(B, T, U, outputs)`.
+    pub(crate) fn join(&self, enc: &Tensor, pred: &Tensor) -> Result<Tensor> {
         let enc = enc.unsqueeze(2)?;
         let pred = pred.unsqueeze(1)?;
         let mut x = enc.broadcast_add(&pred)?;
@@ -358,7 +417,11 @@ impl JointNetwork {
             JointActivation::Sigmoid => candle_nn::ops::sigmoid(&x)?,
             JointActivation::Tanh => x.tanh()?,
         };
-        self.out.forward(&x)
+        let (b, t, u, h) = x.dims4()?;
+        let flat = x.reshape((b * t * u, h))?;
+        let out = self.out.forward(&flat)?;
+        let out_dim = out.dim(D::Minus1)?;
+        out.reshape((b, t, u, out_dim))
     }
 }
 
@@ -377,54 +440,470 @@ impl Decoder for RnntDecoder {
         &self.vocabulary
     }
 
-    /// Always greedy; `config.decoding` is ignored, since `ParakeetModel`
-    /// rejects beam search for RNNT before decoding.
+    /// Greedy by default, or time-synchronous RNNT beam search when
+    /// `config.rnnt_beam` is set.
     fn decode(
         &self,
         feature: &Tensor,
         state: &DecoderState,
-        _config: &DecodingConfig,
-        _end: WindowEnd,
+        config: &DecodingConfig,
+        end: WindowEnd,
     ) -> Result<(Vec<AlignedToken>, DecoderState)> {
+        if let Some(beam_cfg) = config.rnnt_beam {
+            return self.decode_beam(feature, state, config, beam_cfg, end);
+        }
         let length = feature.dim(1)?;
         let tr = self.time_ratio;
         let vocab_size = self.vocabulary.len() + 1;
-        let mut hypothesis = Vec::new();
-        let mut step = 0usize;
-        let mut new_symbols = 0usize;
-        let mut state = state.clone();
+        let mut emissions = Vec::new();
+        let steps = GreedySteps::new(&self.transducer, feature, state)?;
+        let mut position = Position::new(steps, self.max_symbols.get());
 
-        while step < length {
-            let out = self.transducer.step(&state, &feature.narrow(1, step, 1)?)?;
-
-            let token_logits = out.joint_out.i((0, 0, 0, ..))?;
-            let pred_token = token_logits.argmax(D::Minus1)?.to_vec0::<u32>()? as usize;
-
-            let confidence = confidence_from_logits(&token_logits, vocab_size)?;
-
-            if pred_token != self.vocabulary.len() {
-                hypothesis.push(AlignedToken::new(
-                    pred_token,
-                    tokenizer::token_text(pred_token, &self.vocabulary)?,
-                    step as f64 * tr,
-                    1.0 * tr,
-                    confidence,
-                ));
-                state = out.emit(pred_token);
-
-                new_symbols += 1;
-                if new_symbols >= self.max_symbols.get() {
-                    step += 1;
-                    new_symbols = 0;
+        while position.frame < length {
+            let logits = position.logits()?;
+            let token = argmax(&logits);
+            if token == self.vocabulary.len() {
+                position.advance();
+                continue;
+            }
+            let expected = match &config.expected_words {
+                Some(words) => words.find(&position, token, &logits, length, end)?,
+                None => None,
+            };
+            match expected {
+                Some(found) => {
+                    emissions.extend(found.emissions);
+                    position = found.position;
                 }
-            } else {
-                step += 1;
-                new_symbols = 0;
+                None => emissions.push(position.emit(token, logits)?),
             }
         }
 
-        Ok((hypothesis, state))
+        let mut hypothesis: Vec<AlignedToken> = emissions
+            .into_iter()
+            .map(
+                |Emission {
+                     token,
+                     frame,
+                     logits,
+                 }| {
+                    Ok(AlignedToken::new(
+                        token,
+                        tokenizer::token_text(token, &self.vocabulary)?,
+                        frame as f64 * tr,
+                        1.0 * tr,
+                        confidence_from_logits(&logits, vocab_size),
+                    ))
+                },
+            )
+            .collect::<Result<_>>()?;
+        if end == WindowEnd::UtteranceEnd
+            && let Some(words) = &config.expected_words
+        {
+            hypothesis = words.apply_phonetic(hypothesis);
+        }
+        Ok((hypothesis, position.steps.into_state()))
     }
+}
+
+#[derive(Clone)]
+struct BeamHyp {
+    score: f64,
+    tokens: Vec<usize>,
+    frames: Vec<usize>,
+    confs: Vec<f64>,
+    state: DecoderState,
+    pred: Prediction,
+}
+
+fn log_sum_exp(a: f64, b: f64) -> f64 {
+    let m = a.max(b);
+    m + ((a - m).exp() + (b - m).exp()).ln()
+}
+
+fn log_softmax_slice(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = logits.iter().map(|&x| f64::from((x - max).exp())).sum();
+    let lse = max + sum.ln() as f32;
+    logits.iter().map(|&x| x - lse).collect()
+}
+
+impl RnntDecoder {
+    fn decode_beam(
+        &self,
+        feature: &Tensor,
+        init_state: &DecoderState,
+        config: &DecodingConfig,
+        beam_cfg: RnntBeamConfig,
+        end: WindowEnd,
+    ) -> Result<(Vec<AlignedToken>, DecoderState)> {
+        let length = feature.dim(1)?;
+        let blank_id = self.vocabulary.len();
+        let vocab_size = blank_id + 1;
+        let beam_size = beam_cfg.beam_size.max(1);
+        let max_sym = self.max_symbols.get();
+        let tr = self.time_ratio;
+        let device = feature.device();
+        let frames = self.transducer.joint.project_encoder(feature)?;
+
+        let init_pred = self.transducer.predict(init_state, device)?;
+        let mut beam = vec![BeamHyp {
+            score: 0.0,
+            tokens: Vec::new(),
+            frames: Vec::new(),
+            confs: Vec::new(),
+            state: init_state.clone(),
+            pred: init_pred,
+        }];
+        let mut future: HashMap<usize, Vec<BeamHyp>> = HashMap::new();
+
+        for t in 0..length {
+            if let Some(arriving) = future.remove(&t) {
+                let mut map: HashMap<Vec<usize>, BeamHyp> =
+                    beam.into_iter().map(|h| (h.tokens.clone(), h)).collect();
+                for h in arriving {
+                    match map.get_mut(&h.tokens) {
+                        Some(existing) => {
+                            let merged = log_sum_exp(existing.score, h.score);
+                            if h.score > existing.score {
+                                *existing = h;
+                            }
+                            existing.score = merged;
+                        }
+                        None => {
+                            map.insert(h.tokens.clone(), h);
+                        }
+                    }
+                }
+                beam = map.into_values().collect();
+                beam.sort_by(|a, b| b.score.total_cmp(&a.score));
+                beam.truncate(beam_size);
+            }
+
+            let enc_t = frames.narrow(1, t, 1)?;
+            let mut next_beam: HashMap<Vec<usize>, BeamHyp> = HashMap::new();
+            let mut cur = beam;
+
+            for sym in 0..max_sym {
+                if cur.is_empty() {
+                    break;
+                }
+                let b_cur = cur.len();
+                let mut logits_flat = Vec::with_capacity(b_cur * vocab_size);
+                for hyp in &cur {
+                    let row = self
+                        .transducer
+                        .joint
+                        .join(&enc_t, &hyp.pred.projected)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    logits_flat.extend_from_slice(&row);
+                }
+
+                // Margin-gated fast path: when only 1 hyp is active and top-1
+                // dominates #2 by >= fast_margin, avoid full sorting/branching.
+                if b_cur == 1 && next_beam.is_empty() && beam_cfg.fast_margin > 0.0 {
+                    let row = &logits_flat[..vocab_size];
+                    let mut best_i = 0usize;
+                    let mut best_v = f32::NEG_INFINITY;
+                    let mut second_v = f32::NEG_INFINITY;
+                    for (idx, &v) in row.iter().enumerate() {
+                        if v > best_v {
+                            second_v = best_v;
+                            best_v = v;
+                            best_i = idx;
+                        } else if v > second_v {
+                            second_v = v;
+                        }
+                    }
+                    if best_v - second_v >= beam_cfg.fast_margin {
+                        let lp = log_softmax_slice(row);
+                        let mut hyp = cur.swap_remove(0);
+                        if best_i == blank_id {
+                            hyp.score += f64::from(lp[blank_id]);
+                            next_beam.insert(hyp.tokens.clone(), hyp);
+                            break;
+                        }
+                        if let Some(words) = &config.expected_words {
+                            let steps = GreedySteps::from_projected(
+                                &self.transducer,
+                                frames.clone(),
+                                &hyp.state,
+                                Some(hyp.pred.clone()),
+                            )?;
+                            let pos = Position::at(steps, t, sym, max_sym);
+                            let rc_logits: Rc<[f32]> = row.into();
+                            if let Some(found) =
+                                words.find(&pos, best_i, &rc_logits, length, end)?
+                            {
+                                let mut h2 = hyp.clone();
+                                for em in &found.emissions {
+                                    h2.tokens.push(em.token);
+                                    h2.frames.push(em.frame);
+                                    h2.confs
+                                        .push(confidence_from_logits(&em.logits, vocab_size));
+                                }
+                                let f_frame = found.position.frame;
+                                h2.state = found.position.steps.into_state();
+                                h2.pred = self.transducer.predict(&h2.state, device)?;
+                                if f_frame <= t {
+                                    cur.push(h2);
+                                } else if f_frame == t + 1 {
+                                    next_beam.insert(h2.tokens.clone(), h2);
+                                } else {
+                                    future.entry(f_frame).or_default().push(h2);
+                                }
+                                if f_frame > t {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        let conf = confidence_from_logits(row, vocab_size);
+                        let next_state =
+                            DecoderState::after_emitting(best_i, hyp.pred.lstm.clone());
+                        let next_pred = self.transducer.predict(&next_state, device)?;
+                        hyp.score += f64::from(lp[best_i]) + f64::from(beam_cfg.token_bonus);
+                        hyp.tokens.push(best_i);
+                        hyp.frames.push(t);
+                        hyp.confs.push(conf);
+                        hyp.state = next_state;
+                        hyp.pred = next_pred;
+                        if sym + 1 >= max_sym {
+                            next_beam.insert(hyp.tokens.clone(), hyp);
+                            break;
+                        }
+                        cur.push(hyp);
+                        continue;
+                    }
+                }
+
+                // On first step of frame, check acoustic hotwords for leading hyp.
+                if sym == 0
+                    && let Some(words) = &config.expected_words
+                {
+                    let row0 = &logits_flat[..vocab_size];
+                    let top0 = argmax(row0);
+                    if top0 != blank_id {
+                        let hyp0 = &cur[0];
+                        let steps = GreedySteps::from_projected(
+                            &self.transducer,
+                            frames.clone(),
+                            &hyp0.state,
+                            Some(hyp0.pred.clone()),
+                        )?;
+                        let pos = Position::at(steps, t, 0, max_sym);
+                        let rc_logits: Rc<[f32]> = row0.into();
+                        if let Some(found) = words.find(&pos, top0, &rc_logits, length, end)? {
+                            let mut h2 = hyp0.clone();
+                            let mut added_lp = 0.0f64;
+                            for em in &found.emissions {
+                                let lp_em = log_softmax_slice(&em.logits);
+                                added_lp += f64::from(lp_em[em.token]);
+                                h2.tokens.push(em.token);
+                                h2.frames.push(em.frame);
+                                h2.confs
+                                    .push(confidence_from_logits(&em.logits, vocab_size));
+                            }
+                            // Boost the matched hotword so it competes with the
+                            // acoustic misspelling in the beam at its end frame.
+                            h2.score = hyp0.score + added_lp.max(-0.5) + 0.5;
+                            let f_frame = found.position.frame;
+                            h2.state = found.position.steps.into_state();
+                            h2.pred = self.transducer.predict(&h2.state, device)?;
+                            if f_frame <= t + 1 {
+                                next_beam.insert(h2.tokens.clone(), h2);
+                            } else {
+                                future.entry(f_frame).or_default().push(h2);
+                            }
+                        }
+                    }
+                }
+
+                let mut expand: HashMap<Vec<usize>, (f64, usize, usize, f64)> = HashMap::new();
+                for (hi, hyp) in cur.iter().enumerate() {
+                    let row = &logits_flat[hi * vocab_size..(hi + 1) * vocab_size];
+                    let lp = log_softmax_slice(row);
+                    // 1. Blank transition -> advance to t+1.
+                    let b_score = hyp.score + f64::from(lp[blank_id]);
+                    match next_beam.get_mut(&hyp.tokens) {
+                        Some(existing) => {
+                            let merged = log_sum_exp(existing.score, b_score);
+                            if b_score > existing.score {
+                                *existing = hyp.clone();
+                            }
+                            existing.score = merged;
+                        }
+                        None => {
+                            let mut h_next = hyp.clone();
+                            h_next.score = b_score;
+                            next_beam.insert(h_next.tokens.clone(), h_next);
+                        }
+                    }
+                    // 2. Non-blank top-(beam_size+1) transitions.
+                    if sym + 1 < max_sym {
+                        let conf = confidence_from_logits(row, vocab_size);
+                        let mut top: Vec<(usize, f32)> = Vec::with_capacity(beam_size + 2);
+                        for (tid, &val) in lp.iter().enumerate() {
+                            if tid == blank_id {
+                                continue;
+                            }
+                            if top.len() < beam_size {
+                                top.push((tid, val));
+                                if top.len() == beam_size {
+                                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                }
+                            } else if val > top[beam_size - 1].1 {
+                                top[beam_size - 1] = (tid, val);
+                                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            }
+                        }
+                        for (tid, val) in top {
+                            let n_score =
+                                hyp.score + f64::from(val) + f64::from(beam_cfg.token_bonus);
+                            let mut nk = hyp.tokens.clone();
+                            nk.push(tid);
+                            match expand.get_mut(&nk) {
+                                Some(entry) => {
+                                    let merged = log_sum_exp(entry.0, n_score);
+                                    if n_score > entry.0 {
+                                        *entry = (merged, hi, tid, conf);
+                                    } else {
+                                        entry.0 = merged;
+                                    }
+                                }
+                                None => {
+                                    expand.insert(nk, (n_score, hi, tid, conf));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if expand.is_empty() {
+                    break;
+                }
+                let best_blank = next_beam
+                    .values()
+                    .map(|h| h.score)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let mut sorted_exp: Vec<_> = expand.into_iter().collect();
+                sorted_exp.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                sorted_exp.truncate(beam_size);
+
+                let mut next_cur = Vec::with_capacity(sorted_exp.len());
+                for (nk, (n_score, hi, tid, conf)) in sorted_exp {
+                    if n_score <= best_blank - f64::from(beam_cfg.prune_margin) {
+                        continue;
+                    }
+                    let parent = &cur[hi];
+                    let next_state = DecoderState::after_emitting(tid, parent.pred.lstm.clone());
+                    let next_pred = self.transducer.predict(&next_state, device)?;
+                    let mut n_frames = parent.frames.clone();
+                    n_frames.push(t);
+                    let mut n_confs = parent.confs.clone();
+                    n_confs.push(conf);
+                    next_cur.push(BeamHyp {
+                        score: n_score,
+                        tokens: nk,
+                        frames: n_frames,
+                        confs: n_confs,
+                        state: next_state,
+                        pred: next_pred,
+                    });
+                }
+                cur = next_cur;
+            }
+
+            let mut next_vec: Vec<BeamHyp> = next_beam.into_values().collect();
+            next_vec.sort_by(|a, b| b.score.total_cmp(&a.score));
+            next_vec.truncate(beam_size);
+            beam = next_vec;
+        }
+
+        // Collect any future hotword hypotheses landing at or past `length`.
+        for (_, arriving) in future {
+            beam.extend(arriving);
+        }
+        beam.sort_by(|a, b| b.score.total_cmp(&a.score));
+        beam.truncate(beam_size);
+
+        let mut decoded_hyps: Vec<(f64, Vec<AlignedToken>, DecoderState)> =
+            Vec::with_capacity(beam.len());
+        for hyp in beam {
+            let mut aligned: Vec<AlignedToken> = hyp
+                .tokens
+                .iter()
+                .zip(hyp.frames.iter())
+                .zip(hyp.confs.iter())
+                .map(|((&tok, &fr), &conf)| {
+                    Ok(AlignedToken::new(
+                        tok,
+                        tokenizer::token_text(tok, &self.vocabulary)?,
+                        fr as f64 * tr,
+                        1.0 * tr,
+                        conf,
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            if end == WindowEnd::UtteranceEnd
+                && let Some(words) = &config.expected_words
+            {
+                aligned = words.apply_phonetic(aligned);
+            }
+            decoded_hyps.push((hyp.score, aligned, hyp.state));
+        }
+
+        let winner_idx = if let Some(rescorer) = &config.nbest_rescorer
+            && decoded_hyps.len() >= 2
+        {
+            let candidates: Vec<(f64, String)> = decoded_hyps
+                .iter()
+                .map(|(sc, toks, _)| {
+                    let text: String = toks.iter().map(|t| t.text()).collect();
+                    (*sc, text.trim().to_string())
+                })
+                .collect();
+            rescorer.0(&candidates).min(decoded_hyps.len() - 1)
+        } else {
+            0
+        };
+        let (_, tokens, state) = decoded_hyps.swap_remove(winner_idx);
+        Ok((tokens, state))
+    }
+}
+
+/// A transducer with random weights, three tokens and a blank. Encoder
+/// features must have width 2.
+#[cfg(test)]
+pub(crate) fn random_transducer() -> Transducer {
+    let vb = VarBuilder::from_varmap(&candle_nn::VarMap::new(), DType::F32, &candle::Device::Cpu);
+    let size = 2;
+    let predictor = PredictNetwork {
+        pred_hidden: size,
+        embed: candle_nn::embedding(4, size, vb.pp("embed")).unwrap(),
+        dec_rnn: Lstm {
+            layers: vec![LstmLayer {
+                w_ih: WeightedLinear::Float32(Linear::new(
+                    Tensor::randn(0f32, 1.0, (4 * size, size), vb.device()).unwrap(),
+                    Some(Tensor::randn(0f32, 1.0, 4 * size, vb.device()).unwrap()),
+                )),
+                w_hh: WeightedLinear::Float32(Linear::new(
+                    Tensor::randn(0f32, 1.0, (4 * size, size), vb.device()).unwrap(),
+                    None,
+                )),
+            }],
+            hidden_size: size,
+            num_layers: 1,
+        },
+    };
+    let joint = JointNetwork {
+        pred: WeightedLinear::Float32(candle_nn::linear(size, size, vb.pp("pred")).unwrap()),
+        enc: WeightedLinear::Float32(candle_nn::linear(size, size, vb.pp("enc")).unwrap()),
+        activation: JointActivation::Tanh,
+        out: WeightedLinear::Float32(candle_nn::linear(size, 4, vb.pp("out")).unwrap()),
+    };
+    Transducer { predictor, joint }
 }
 
 /// A transducer whose joint network outputs `joint_out` at every step,
@@ -458,15 +937,15 @@ pub(crate) fn frame_transducer(joint_out: &[f32], shift: &[f32]) -> Transducer {
     // unit by `shift`.
     let out_weight = shift.iter().flat_map(|&s| [s, 0.0]).collect();
     Transducer {
-        predictor: PredictNetwork::load(&args, zeros).unwrap(),
+        predictor: PredictNetwork::load(&args, WeightFormat::Float32, zeros).unwrap(),
         joint: JointNetwork {
-            pred: Linear::new(matrix(vec![0.0; 4], 2), None),
-            enc: Linear::new(matrix(vec![1.0, 0.0, 0.0, 1.0], 2), None),
+            pred: WeightedLinear::Float32(Linear::new(matrix(vec![0.0; 4], 2), None)),
+            enc: WeightedLinear::Float32(Linear::new(matrix(vec![1.0, 0.0, 0.0, 1.0], 2), None)),
             activation: JointActivation::Tanh,
-            out: Linear::new(
+            out: WeightedLinear::Float32(Linear::new(
                 matrix(out_weight, joint_out.len()),
                 Some(Tensor::new(joint_out, &device).unwrap()),
-            ),
+            )),
         },
     }
 }
@@ -570,7 +1049,7 @@ mod tests {
             })
             .collect();
         let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-        Lstm::load(2, 1, 1, true, vb.pp("dec_rnn"))
+        Lstm::load(2, 1, 1, true, WeightFormat::Float32, vb.pp("dec_rnn"))
     }
 
     const W_IH: &[f32] = &[0.0; 8];
@@ -579,7 +1058,10 @@ mod tests {
     const B_HH: &[f32] = &[10.0, 20.0, 30.0, 40.0];
 
     fn bias(lstm: &Lstm) -> Vec<f32> {
-        lstm.layers[0].bias.to_vec1().unwrap()
+        match &lstm.layers[0].w_ih {
+            WeightedLinear::Float32(l) => l.bias().unwrap().to_vec1().unwrap(),
+            WeightedLinear::Quantized { bias, .. } => bias.as_ref().unwrap().to_vec1().unwrap(),
+        }
     }
 
     #[test]

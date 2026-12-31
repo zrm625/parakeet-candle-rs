@@ -14,6 +14,31 @@ with eight Rayon threads. They use the pinned Parakeet TDT 0.6B v3 snapshot,
 float32 weights and greedy decoding. The host was shared. Timings are
 medians of five warm runs unless marked otherwise. No downloads are included.
 
+## Faster encoder and greedy decoding
+
+These changes came after the measurements in the rest of this report, so the
+processing times below are higher than current ones. Whole-clip greedy
+decoding of the seven-second LibriVox clip with TDT 0.6B v3 in float32, on
+the same machine, against `305d257`:
+
+| Device | Before | After |
+| --- | ---: | ---: |
+| RTX 5080, CUDA | 335 ms | 25 ms |
+| Ryzen 7 9800X3D, CPU | 2,500 ms | 440 to 480 ms |
+
+Cells are medians of 15 warm runs, repeated twice. The host was shared.
+
+- Candle runs a depthwise convolution as one convolution per channel. The
+  encoder has 1,024 channels in each of 24 layers, so those calls took most of
+  its time at any clip length. They now run one kernel tap at a time over all
+  channels.
+- Greedy decoding runs the prediction network once per token instead of once
+  per step, and reads each step's logits back from the device once.
+- The log-mel front end skips the zeros in each mel filter.
+
+Token IDs and times matched the previous build on every clip compared. Peak
+GPU memory was within 32 MiB on short clips.
+
 ## Recorded speech
 
 Seven mixed-speaker recordings contain 1,509 words. Four single-speaker
