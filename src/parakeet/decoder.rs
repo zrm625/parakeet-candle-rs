@@ -121,7 +121,7 @@ impl DecoderState {
         }
     }
 
-    fn after_emitting(token: usize, lstm: (Tensor, Tensor)) -> Self {
+    pub(crate) fn after_emitting(token: usize, lstm: (Tensor, Tensor)) -> Self {
         Self {
             predictor: Some(PredictorContext {
                 last_token: Some(token),
@@ -188,15 +188,16 @@ impl TransducerStep {
 
 /// The prediction network's output for one decoder state. It only changes
 /// when a token is emitted.
-struct Prediction {
+#[derive(Clone)]
+pub(crate) struct Prediction {
     /// Projected for the joint network, `(1, 1, H)`.
-    projected: Tensor,
-    lstm: (Tensor, Tensor),
+    pub(crate) projected: Tensor,
+    pub(crate) lstm: (Tensor, Tensor),
 }
 
 impl Transducer {
     /// Runs the prediction network from `state`.
-    fn predict(&self, state: &DecoderState, device: &Device) -> Result<Prediction> {
+    pub(crate) fn predict(&self, state: &DecoderState, device: &Device) -> Result<Prediction> {
         let (decoder_out, lstm) = match &state.predictor {
             None => self.predictor.forward(None, None)?,
             Some(ctx) => match ctx.last_token {
@@ -231,6 +232,7 @@ impl Transducer {
 /// The prediction network only depends on the tokens emitted so far, so it
 /// runs once per token here instead of once per step. Each step reads its
 /// logits back from the device in one transfer.
+#[derive(Clone)]
 pub(crate) struct GreedySteps<'a> {
     transducer: &'a Transducer,
     /// The window's encoder features, projected for the joint network.
@@ -247,11 +249,25 @@ impl<'a> GreedySteps<'a> {
         features: &Tensor,
         state: &DecoderState,
     ) -> Result<Self> {
+        Self::from_projected(
+            transducer,
+            transducer.joint.project_encoder(features)?,
+            state,
+            None,
+        )
+    }
+
+    pub(crate) fn from_projected(
+        transducer: &'a Transducer,
+        frames: Tensor,
+        state: &DecoderState,
+        prediction: Option<Prediction>,
+    ) -> Result<Self> {
         Ok(Self {
             transducer,
-            frames: transducer.joint.project_encoder(features)?,
+            frames,
             state: state.clone(),
-            prediction: None,
+            prediction,
         })
     }
 

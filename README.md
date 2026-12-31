@@ -29,6 +29,13 @@ For GPU inference, add `--features cuda` on NVIDIA or `--features metal,accelera
 
 On Unix CPUs, the CLI reads float32 weights directly into the model buffers to reduce peak memory. Use `--mmap` to force the previous loader. Other devices and mixed-precision checkpoints use memory mapping automatically. Library callers can use `load_safetensors` as shown in the [crate example](src/lib.rs).
 
+## Smaller weights and expected words
+
+Two options are in the Rust API only:
+
+- `from_config_value_with_format(config, vb, WeightFormat::Q8)` rounds the encoder's weight matrices to 8 bits while loading. This uses less than half the GPU memory. Transcripts can differ slightly from float32.
+- `model.expected_words(&["Hyprland"])?` prepares names or terms for `DecodingConfig::expected_words`. Where the audio fits one of them almost as well as the model's own choice, decoding writes it instead. It needs an RNNT model, such as Parakeet Unified.
+
 ## Long recordings and live audio
 
 Use `--stream` to transcribe long recordings with bounded audio buffering.

@@ -1,42 +1,40 @@
 use std::num::NonZeroUsize;
 
 use candle::{D, DType, Device, Result, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, ops::softmax_last_dim};
+use candle_nn::{Module, VarBuilder, ops::softmax_last_dim};
 
 use crate::parakeet::cache::CacheLike;
+use crate::parakeet::linear::{WeightFormat, WeightedLinear};
 
 #[derive(Debug, Clone)]
 pub(crate) struct MultiHeadAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
+    q_proj: WeightedLinear,
+    k_proj: WeightedLinear,
+    v_proj: WeightedLinear,
+    out_proj: WeightedLinear,
     n_head: usize,
     head_dim: usize,
 }
 
 impl MultiHeadAttention {
-    pub(crate) fn load(n_head: usize, n_feat: usize, bias: bool, vb: VarBuilder) -> Result<Self> {
-        let q_proj = if bias {
-            candle_nn::linear(n_feat, n_feat, vb.pp("linear_q"))?
-        } else {
-            candle_nn::linear_no_bias(n_feat, n_feat, vb.pp("linear_q"))?
+    pub(crate) fn load(
+        n_head: usize,
+        n_feat: usize,
+        bias: bool,
+        format: WeightFormat,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let load = |name: &str| {
+            let vb = vb.pp(name);
+            let bias = bias.then(|| vb.get(n_feat, "bias")).transpose()?;
+            WeightedLinear::load(format, &vb, (n_feat, n_feat), bias, |vb| {
+                vb.get((n_feat, n_feat), "weight")
+            })
         };
-        let k_proj = if bias {
-            candle_nn::linear(n_feat, n_feat, vb.pp("linear_k"))?
-        } else {
-            candle_nn::linear_no_bias(n_feat, n_feat, vb.pp("linear_k"))?
-        };
-        let v_proj = if bias {
-            candle_nn::linear(n_feat, n_feat, vb.pp("linear_v"))?
-        } else {
-            candle_nn::linear_no_bias(n_feat, n_feat, vb.pp("linear_v"))?
-        };
-        let out_proj = if bias {
-            candle_nn::linear(n_feat, n_feat, vb.pp("linear_out"))?
-        } else {
-            candle_nn::linear_no_bias(n_feat, n_feat, vb.pp("linear_out"))?
-        };
+        let q_proj = load("linear_q")?;
+        let k_proj = load("linear_k")?;
+        let v_proj = load("linear_v")?;
+        let out_proj = load("linear_out")?;
         Ok(Self {
             q_proj,
             k_proj,
@@ -97,15 +95,24 @@ impl MultiHeadAttention {
 #[derive(Debug, Clone)]
 pub(crate) struct RelPositionMultiHeadAttention {
     inner: MultiHeadAttention,
-    linear_pos: Linear,
+    linear_pos: WeightedLinear,
     pos_bias_u: Tensor,
     pos_bias_v: Tensor,
 }
 
 impl RelPositionMultiHeadAttention {
-    pub(crate) fn load(n_head: usize, n_feat: usize, bias: bool, vb: VarBuilder) -> Result<Self> {
-        let inner = MultiHeadAttention::load(n_head, n_feat, bias, vb.clone())?;
-        let linear_pos = candle_nn::linear_no_bias(n_feat, n_feat, vb.pp("linear_pos"))?;
+    pub(crate) fn load(
+        n_head: usize,
+        n_feat: usize,
+        bias: bool,
+        format: WeightFormat,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let inner = MultiHeadAttention::load(n_head, n_feat, bias, format, vb.clone())?;
+        let linear_pos =
+            WeightedLinear::load(format, &vb.pp("linear_pos"), (n_feat, n_feat), None, |vb| {
+                vb.get((n_feat, n_feat), "weight")
+            })?;
         let pos_bias_u = vb.get((n_head, n_feat / n_head), "pos_bias_u")?;
         let pos_bias_v = vb.get((n_head, n_feat / n_head), "pos_bias_v")?;
         Ok(Self {
@@ -133,43 +140,43 @@ impl RelPositionMultiHeadAttention {
         mask: Option<&Tensor>,
         cache: Option<&mut dyn CacheLike>,
     ) -> Result<Tensor> {
-        let q_proj = self.inner.q_proj.forward(q)?;
-        let k_proj = self.inner.k_proj.forward(k)?;
-        let v_proj = self.inner.v_proj.forward(v)?;
-        let p_proj = self.linear_pos.forward(pos_emb)?;
+        let (b, tq, _) = q.dims3()?;
+        let (_, tk, _) = k.dims3()?;
+        let (q_u, q_v) = {
+            let q_proj = self.inner.q_proj.forward(q)?;
+            let q = q_proj.reshape((b, tq, self.inner.n_head, self.inner.head_dim))?;
+            let q_u = q
+                .broadcast_add(&self.pos_bias_u.reshape((
+                    1,
+                    1,
+                    self.inner.n_head,
+                    self.inner.head_dim,
+                ))?)?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let q_v = q
+                .broadcast_add(&self.pos_bias_v.reshape((
+                    1,
+                    1,
+                    self.inner.n_head,
+                    self.inner.head_dim,
+                ))?)?
+                .transpose(1, 2)?
+                .contiguous()?;
+            (q_u, q_v)
+        };
 
-        let (b, tq, _) = q_proj.dims3()?;
-        let (_, tk, _) = k_proj.dims3()?;
-        let (_, pos_len, _) = p_proj.dims3()?;
-
-        let q = q_proj.reshape((b, tq, self.inner.n_head, self.inner.head_dim))?;
-        let q_u = q
-            .broadcast_add(&self.pos_bias_u.reshape((
-                1,
-                1,
-                self.inner.n_head,
-                self.inner.head_dim,
-            ))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let q_v = q
-            .broadcast_add(&self.pos_bias_v.reshape((
-                1,
-                1,
-                self.inner.n_head,
-                self.inner.head_dim,
-            ))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-
-        let mut k = k_proj
+        let mut k = self
+            .inner
+            .k_proj
+            .forward(k)?
             .reshape((b, tk, self.inner.n_head, self.inner.head_dim))?
             .transpose(1, 2)?;
-        let mut v = v_proj
+        let mut v = self
+            .inner
+            .v_proj
+            .forward(v)?
             .reshape((b, tk, self.inner.n_head, self.inner.head_dim))?
-            .transpose(1, 2)?;
-        let p = p_proj
-            .reshape((b, pos_len, self.inner.n_head, self.inner.head_dim))?
             .transpose(1, 2)?;
 
         if let Some(cache) = cache {
@@ -180,34 +187,55 @@ impl RelPositionMultiHeadAttention {
         let v = v.contiguous()?;
 
         let scale = (self.inner.head_dim as f64).powf(-0.5);
-        let k_t = k.transpose(2, 3)?.contiguous()?;
-        let mut matrix_ac = q_u.matmul(&k_t)?;
-        let matrix_bd = {
-            let p_t = p.transpose(2, 3)?.contiguous()?;
-            let bd = q_v.matmul(&p_t)?;
-            Self::rel_shift(bd)?
-        };
-        let mut matrix_bd = matrix_bd;
         let k_len = k.dims4()?.2;
-        if matrix_bd.dims4()?.3 > k_len {
-            matrix_bd = matrix_bd.narrow(3, 0, k_len)?;
-        }
+        let matrix_ac = {
+            let k_t = k.transpose(2, 3)?.contiguous()?;
+            drop(k);
+            (&q_u.matmul(&k_t)? * scale)?
+        };
+        drop(q_u);
+        let matrix_bd = {
+            let p_proj = self.linear_pos.forward(pos_emb)?;
+            let (_, pos_len, _) = p_proj.dims3()?;
+            let p_t = p_proj
+                .reshape((b, pos_len, self.inner.n_head, self.inner.head_dim))?
+                .transpose(1, 2)?
+                .transpose(2, 3)?
+                .contiguous()?;
+            drop(p_proj);
+            let bd = q_v.matmul(&p_t)?;
+            drop(p_t);
+            drop(q_v);
+            let mut bd = Self::rel_shift(bd)?;
+            if bd.dims4()?.3 > k_len {
+                bd = bd.narrow(3, 0, k_len)?;
+            }
+            (&bd * scale)?
+        };
 
-        matrix_ac = (&matrix_ac * scale)?;
-        matrix_bd = (&matrix_bd * scale)?;
         let mut scores = matrix_ac.broadcast_add(&matrix_bd)?;
+        drop(matrix_ac);
+        drop(matrix_bd);
         if let Some(mask) = mask {
             scores = scores.broadcast_add(mask)?;
         }
 
         let attn = softmax_last_dim(&scores)?;
+        drop(scores);
         let out = attn.matmul(&v)?;
+        drop(attn);
+        drop(v);
         let out = out
             .transpose(1, 2)?
             .reshape((b, tq, self.inner.n_head * self.inner.head_dim))?;
         self.inner.out_proj.forward(&out)
     }
 }
+
+/// The most frames the table built at load time covers, 164 seconds at the
+/// usual 80 ms each. A checkpoint's `pos_emb_max_len` can ask for far more than
+/// callers send at once, and the whole table would stay in device memory.
+const MAX_TABLE_FRAMES: NonZeroUsize = NonZeroUsize::new(512).unwrap();
 
 #[derive(Debug, Clone)]
 pub(crate) struct RelPositionalEncoding {
@@ -229,6 +257,7 @@ impl RelPositionalEncoding {
         } else {
             1.0
         };
+        let max_len = max_len.min(MAX_TABLE_FRAMES);
         let pe = Self::build_pe(d_model, max_len, device)?;
         Ok(Self {
             d_model,
